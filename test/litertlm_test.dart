@@ -55,7 +55,7 @@ void main() {
   test('exports engine config API', () {
     final config = EngineConfig(modelPath: 'model.litertlm');
 
-    expect(config.backend, const Backend.cpu());
+    expect(config.backend, isNull);
     expect(config.modelPath, 'model.litertlm');
   });
 
@@ -65,46 +65,47 @@ void main() {
     );
 
     expect(error, isA<LiteRtLmException>());
-    expect(error, isA<LiteRtLmNativeException>());
-    expect(error.code, LiteRtLmNativeException.outOfMemoryCode);
+    expect(error, isNot(isA<LiteRtLmNativeException>()));
     expect(error.operation, LiteRtLmOperation.conversationCreation);
     expect(error.operation.nativeValue, 1);
   });
 
-  test('native exception retains unknown error codes', () {
-    const error = LiteRtLmNativeException(
-      'Future native failure.',
-      LiteRtLmOperation.sessionCreation,
-      code: 42,
-    );
-
-    expect(error.code, 42);
-    expect(error.operation, LiteRtLmOperation.sessionCreation);
+  test('an SDK message without a structured code stays unclassified', () {
+    const error = LiteRtLmNativeException('Failed to open model.');
+    expect(error.statusCode, isNull);
+    expect(error, isA<LiteRtLmException>());
   });
+
+  test(
+    'disposing before initialization is terminal and does not open the model',
+    () async {
+      final engine = Engine(
+        engineConfig: const EngineConfig(modelPath: 'not-a-model'),
+      );
+      await engine.dispose();
+      await engine.dispose();
+      await expectLater(engine.initialize(), throwsA(isA<LiteRtLmException>()));
+    },
+  );
 
   test('exports experimental flags API', () {
     try {
       ExperimentalFlags.enableBenchmark = true;
-      ExperimentalFlags.enableSpeculativeDecoding = false;
       ExperimentalFlags.enableConversationConstrainedDecoding = true;
       ExperimentalFlags.filterChannelContentFromKvCache = true;
       ExperimentalFlags.visualTokenBudget = 280;
 
       expect(ExperimentalFlags.enableBenchmark, isTrue);
-      expect(ExperimentalFlags.enableSpeculativeDecoding, isFalse);
       expect(ExperimentalFlags.enableConversationConstrainedDecoding, isTrue);
       expect(ExperimentalFlags.filterChannelContentFromKvCache, isTrue);
       expect(ExperimentalFlags.visualTokenBudget, 280);
 
-      ExperimentalFlags.enableSpeculativeDecoding = null;
-      expect(ExperimentalFlags.enableSpeculativeDecoding, isNull);
       ExperimentalFlags.filterChannelContentFromKvCache = null;
       expect(ExperimentalFlags.filterChannelContentFromKvCache, isNull);
       ExperimentalFlags.visualTokenBudget = null;
       expect(ExperimentalFlags.visualTokenBudget, isNull);
     } finally {
       ExperimentalFlags.enableBenchmark = false;
-      ExperimentalFlags.enableSpeculativeDecoding = null;
       ExperimentalFlags.enableConversationConstrainedDecoding = false;
       ExperimentalFlags.filterChannelContentFromKvCache = null;
       ExperimentalFlags.visualTokenBudget = null;
@@ -114,13 +115,9 @@ void main() {
   test('exports callback streaming API', () {
     final messages = <Message>[];
     Object? error;
-    var isMessageDone = false;
     var isDone = false;
     final callback = MessageCallback.from(
       onMessage: messages.add,
-      onMessageDone: () {
-        isMessageDone = true;
-      },
       onDone: () {
         isDone = true;
       },
@@ -130,11 +127,11 @@ void main() {
     );
 
     callback.onMessage(Message.model(contents: Contents.text('hello')));
-    callback.onMessageDone();
+    callback.onMessage(Message.model(finishReason: 'stop'));
     callback.onDone();
     expect(callback, isA<MessageCallback>());
-    expect(messages.single.text, 'hello');
-    expect(isMessageDone, isTrue);
+    expect(messages.first.text, 'hello');
+    expect(messages.last.isEndOfTurn, isTrue);
     expect(isDone, isTrue);
     expect(error, isNull);
   });
@@ -160,14 +157,31 @@ void main() {
     expect(parsed.contents.values, hasLength(2));
   });
 
-  test('serializes empty stream sentinel message', () {
-    const message = Message();
-
-    expect(message.role, isNull);
-    expect(message.isEmpty, isTrue);
-    expect(message.toJson(), isEmpty);
-    expect(Message.model().isEmpty, isFalse);
-    expect(Message.model().toJson(), {'role': 'model'});
+  test('preserves turn metadata without passing it back to the model', () {
+    final message = Message.fromJson({
+      'role': 'assistant',
+      'content': 'partial',
+      'finish_reason': 'max_tokens',
+      'executor_stats': {
+        'module_name': 'LLM',
+        'metrics': {'mtp_rounds': 3},
+        'substats': [
+          {
+            'latencies_us': {'decode': 120},
+          },
+        ],
+      },
+    });
+    expect(message.isEndOfTurn, isTrue);
+    expect(message.finishReason, 'max_tokens');
+    expect(message.executorStats!.metrics['mtp_rounds'], 3);
+    expect(
+      message.executorStats!.substats.single.latenciesInMicroseconds['decode'],
+      120,
+    );
+    expect(message.toJson(), Message.modelText('partial').toJson());
+    expect(Message.model().isEndOfTurn, isFalse);
+    expect(Message.fromJson({'finish_reason': 'future'}).isEndOfTurn, isTrue);
   });
 
   test('serializes conversation preface config', () {
@@ -175,12 +189,9 @@ void main() {
       systemMessage: Message.system('be concise'),
       initialMessages: [Message.user('hello')],
       extraContext: {'locale': 'en-US'},
-      sessionConfig: SessionConfig(
-        samplerConfig: SamplerConfig(topK: 8, topP: 0.9, temperature: 0.7),
-        loraConfig: LoraConfig(loraPath: 'adapter.bin'),
-        maxOutputTokens: 128,
-        applyPromptTemplateInSession: false,
-      ),
+      samplerConfig: SamplerConfig(topK: 8, topP: 0.9, temperature: 0.7),
+      loraConfig: LoraConfig(loraPath: 'adapter.bin'),
+      maxOutputTokens: 128,
       automaticToolCalling: false,
     );
 
@@ -194,16 +205,19 @@ void main() {
     });
     expect(json['initialMessages'], isA<List<Object?>>());
     expect(json['extraContext'], {'locale': 'en-US'});
-    final sessionConfig = json['sessionConfig'] as Map<String, Object?>;
-    expect(sessionConfig['samplerConfig'], {
+    expect(json.containsKey('sessionConfig'), isFalse);
+    expect(json['samplerConfig'], {
       'topK': 8,
       'topP': 0.9,
       'temperature': 0.7,
       'seed': 0,
     });
-    expect(sessionConfig['loraConfig'], {'loraPath': 'adapter.bin'});
-    expect(sessionConfig['maxOutputTokens'], 128);
-    expect(sessionConfig['applyPromptTemplateInSession'], false);
+    expect(json['loraConfig'], {'loraPath': 'adapter.bin'});
+    expect(json['maxOutputTokens'], 128);
+    expect(json.containsKey('applyPromptTemplateInSession'), isFalse);
+    expect(const SessionConfig(applyPromptTemplateInSession: false).toJson(), {
+      'applyPromptTemplateInSession': false,
+    });
     expect(json['automaticToolCalling'], false);
   });
 

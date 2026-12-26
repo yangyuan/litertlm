@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'message.dart';
 import 'tool.dart';
 
@@ -50,7 +52,7 @@ class EngineConfig {
   /// Creates an engine configuration.
   const EngineConfig({
     required this.modelPath,
-    this.backend = const Backend.cpu(),
+    this.backend,
     this.visionBackend,
     this.audioBackend,
     this.maxNumTokens,
@@ -58,13 +60,15 @@ class EngineConfig {
     this.cacheDir,
     this.loraRank,
     this.audioLoraRank,
+    this.speculativeDecodingConfig,
+    this.enableModelCache = false,
   });
 
-  /// The file path to the LiteRT-LM model.
+  /// A local file path on native platforms, or a model URL on web.
   final String modelPath;
 
-  /// The backend to use for the engine.
-  final Backend backend;
+  /// The main backend. Null uses the runtime default (CPU, or GPU on web).
+  final Backend? backend;
 
   /// The backend to use for the vision executor.
   final Backend? visionBackend;
@@ -86,6 +90,61 @@ class EngineConfig {
 
   /// The supported rank for Audio LoRA weights.
   final int? audioLoraRank;
+
+  /// Default speculative decoding settings for conversations and sessions.
+  final SpeculativeDecodingConfig? speculativeDecodingConfig;
+
+  /// Opt in to the web SDK's model download cache on supported browsers.
+  /// This is distinct from the native compiled-model [cacheDir].
+  final bool enableModelCache;
+}
+
+/// How to use a model's speculative decoding drafter.
+enum SpeculativeDecodingMode {
+  /// Do not speculate.
+  off,
+
+  /// Speculate at each decode step.
+  on,
+
+  /// Prefer speculation when it is measured to be faster.
+  adaptive,
+}
+
+/// Speculative decoding overrides. Unset fields inherit from the engine.
+class SpeculativeDecodingConfig {
+  /// Creates speculative decoding options.
+  const SpeculativeDecodingConfig({this.mode, this.lenience});
+
+  /// The engine defaults to [SpeculativeDecodingMode.off].
+  final SpeculativeDecodingMode? mode;
+
+  /// A value from 0 to 1. Any value above zero trades quality for speed.
+  /// The default is zero (exact). Not all backends support lenience.
+  final double? lenience;
+
+  /// Converts the options to the numeric values shared by the native SDKs.
+  Map<String, Object?> toJson() => {
+    'mode': ?mode?.index,
+    'lenience': ?lenience,
+  };
+}
+
+/// Constrains the format of a native model response.
+class ResponseFormat {
+  /// Restricts the response to the given JSON schema.
+  ResponseFormat.json(Map<String, Object?> schema)
+    : type = 2,
+      schemaOrPattern = jsonEncode(schema);
+
+  /// Restricts the response to a regular expression.
+  const ResponseFormat.regex(this.schemaOrPattern) : type = 1;
+
+  /// The constraint type shared by the C and Android SDKs.
+  final int type;
+
+  /// The JSON schema or regular expression.
+  final String schemaOrPattern;
 }
 
 /// Definition of a channel for model responses.
@@ -112,15 +171,50 @@ class Channel {
   }
 }
 
+/// Generation settings shared by conversations and raw sessions.
+sealed class GenerationConfig {
+  const GenerationConfig({
+    this.samplerConfig,
+    this.loraConfig,
+    this.maxOutputTokens,
+    this.speculativeDecodingConfig,
+  });
+
+  /// Configuration for the sampling process.
+  final SamplerConfig? samplerConfig;
+
+  /// Configuration for LoRA weights.
+  final LoraConfig? loraConfig;
+
+  /// Maximum output tokens per decode, including reasoning tokens.
+  final int? maxOutputTokens;
+
+  /// Overrides individual fields of the engine's speculative decoding config.
+  final SpeculativeDecodingConfig? speculativeDecodingConfig;
+
+  /// Converts these settings to JSON-compatible values.
+  Map<String, Object?> toJson() => {
+    'samplerConfig': ?samplerConfig?.toJson(),
+    'loraConfig': ?loraConfig?.toJson(),
+    'maxOutputTokens': ?maxOutputTokens,
+    'speculativeDecodingConfig': ?speculativeDecodingConfig?.toJson(),
+  };
+}
+
 /// Configuration for a LiteRT-LM conversation.
-class ConversationConfig {
+class ConversationConfig extends GenerationConfig {
   /// Creates a conversation configuration.
   const ConversationConfig({
     this.systemMessage,
     this.initialMessages = const [],
     this.tools = const [],
     this.extraContext = const {},
-    this.sessionConfig,
+    super.samplerConfig,
+    super.loraConfig,
+    super.maxOutputTokens,
+    super.speculativeDecodingConfig,
+    this.chatTemplate,
+    this.enableResponseFormat = false,
     this.automaticToolCalling = true,
     this.channels,
   });
@@ -137,8 +231,11 @@ class ConversationConfig {
   /// Optional context passed to prompt template rendering.
   final Map<String, Object?> extraContext;
 
-  /// Configuration for the session backing this conversation.
-  final SessionConfig? sessionConfig;
+  /// Optional Jinja chat template overriding the model's template.
+  final String? chatTemplate;
+
+  /// Enables per-message [ResponseFormat] constraints on native platforms.
+  final bool enableResponseFormat;
 
   /// Whether tools will be called automatically.
   final bool automaticToolCalling;
@@ -147,8 +244,10 @@ class ConversationConfig {
   final List<Channel>? channels;
 
   /// Converts this configuration to JSON-compatible values.
+  @override
   Map<String, Object?> toJson() {
     return {
+      ...super.toJson(),
       if (systemMessage case final systemMessage?)
         'systemMessage': systemMessage.toJson(),
       if (initialMessages.isNotEmpty)
@@ -158,8 +257,8 @@ class ConversationConfig {
       if (tools.isNotEmpty)
         'tools': tools.map((tool) => tool.getToolDescription()).toList(),
       if (extraContext.isNotEmpty) 'extraContext': extraContext,
-      if (sessionConfig case final sessionConfig?)
-        'sessionConfig': sessionConfig.toJson(),
+      'chatTemplate': ?chatTemplate,
+      'enableResponseFormat': enableResponseFormat,
       'automaticToolCalling': automaticToolCalling,
       if (channels case final channels?)
         'channels': channels.map((channel) => channel.toJson()).toList(),
@@ -168,34 +267,24 @@ class ConversationConfig {
 }
 
 /// Configuration for a LiteRT-LM session.
-class SessionConfig {
+class SessionConfig extends GenerationConfig {
   /// Creates a session configuration.
   const SessionConfig({
-    this.samplerConfig,
-    this.loraConfig,
-    this.maxOutputTokens,
+    super.samplerConfig,
+    super.loraConfig,
+    super.maxOutputTokens,
+    super.speculativeDecodingConfig,
     this.applyPromptTemplateInSession,
   });
-
-  /// Configuration for the sampling process.
-  final SamplerConfig? samplerConfig;
-
-  /// Configuration for LoRA weights.
-  final LoraConfig? loraConfig;
-
-  /// The maximum number of output tokens.
-  final int? maxOutputTokens;
 
   /// Whether to apply prompt template for this session.
   final bool? applyPromptTemplateInSession;
 
   /// Converts this configuration to JSON-compatible values.
+  @override
   Map<String, Object?> toJson() {
     return {
-      if (samplerConfig case final samplerConfig?)
-        'samplerConfig': samplerConfig.toJson(),
-      if (loraConfig case final loraConfig?) 'loraConfig': loraConfig.toJson(),
-      'maxOutputTokens': ?maxOutputTokens,
+      ...super.toJson(),
       'applyPromptTemplateInSession': ?applyPromptTemplateInSession,
     };
   }

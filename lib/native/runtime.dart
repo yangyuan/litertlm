@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'none.dart'
     if (dart.library.io) 'io.dart'
     if (dart.library.js_interop) 'web.dart'
@@ -8,6 +10,47 @@ import '../litertlm/config.dart';
 import '../litertlm/message.dart';
 import '../litertlm/runtime.dart';
 import '../litertlm/session.dart';
+import '../litertlm/tool.dart';
+
+/// Validates the optional quality/speed trade-off before crossing the ABI.
+void validateSpeculation(SpeculativeDecodingConfig? config) {
+  final value = config?.lenience;
+  if (value != null && !(value >= 0 && value <= 1)) {
+    throw ArgumentError.value(value, 'lenience', 'must be between 0 and 1');
+  }
+}
+
+/// Arguments for a single native generation round.
+final class SendOptions {
+  /// Creates options for one send.
+  const SendOptions({
+    this.extraContext,
+    this.maxOutputTokens,
+    this.toolChoice,
+    this.responseFormat,
+  });
+
+  /// Extra template context.
+  final Map<String, Object?>? extraContext;
+
+  /// Per-send output limit.
+  final int? maxOutputTokens;
+
+  /// Tool constraint for the first round only.
+  final ToolChoice? toolChoice;
+
+  /// Constraint on the answer.
+  final ResponseFormat? responseFormat;
+
+  /// Android bridge representation.
+  String toJsonString() => jsonEncode({
+    'extraContext': ?extraContext,
+    'maxOutputTokens': ?maxOutputTokens,
+    'toolChoice': ?toolChoice?.toJson(),
+    'constraintType': ?responseFormat?.type,
+    'constraint': ?responseFormat?.schemaOrPattern,
+  });
+}
 
 /// Internal bridge implemented by each LiteRT-LM platform runtime.
 abstract interface class LiteRtLmNativeRuntime {
@@ -18,11 +61,6 @@ abstract interface class LiteRtLmNativeRuntime {
   bool get enableBenchmark;
 
   set enableBenchmark(bool value);
-
-  /// Whether speculative decoding is explicitly enabled for engine creation.
-  bool? get enableSpeculativeDecoding;
-
-  set enableSpeculativeDecoding(bool? value);
 
   /// Whether constrained decoding is enabled when creating conversations.
   bool get enableConversationConstrainedDecoding;
@@ -49,17 +87,8 @@ abstract interface class LiteRtLmNativeRuntime {
 
   set visualTokenBudget(int? value);
 
-  /// Creates a native engine handle.
-  EngineHandle createEngine(EngineConfig config);
-
-  /// Loads model capability information.
-  CapabilitiesHandle createCapabilities(String modelPath);
-
-  /// Checks whether loaded capabilities support speculative decoding.
-  bool hasSpeculativeDecodingSupport(CapabilitiesHandle capabilities);
-
-  /// Deletes loaded capability information.
-  void deleteCapabilities(CapabilitiesHandle capabilities);
+  /// Loads a snapshot and releases the native model file.
+  Map<String, Object?> loadModelInfo(String modelPath);
 
   /// Runs a native benchmark.
   Future<BenchmarkInfo> benchmark(
@@ -69,7 +98,7 @@ abstract interface class LiteRtLmNativeRuntime {
   });
 
   /// Initializes a native engine.
-  Future<void> initializeEngine(EngineHandle engine);
+  Future<EngineHandle> initializeEngine(EngineConfig config);
 
   /// Creates a native conversation handle.
   Future<ConversationHandle> createConversation(
@@ -83,24 +112,26 @@ abstract interface class LiteRtLmNativeRuntime {
     SessionConfig config,
   );
 
+  /// Copies a conversation and its prefilled state.
+  Future<ConversationHandle> cloneConversation(ConversationHandle conversation);
+
+  /// Copies a session and its prefilled state.
+  Future<SessionHandle> cloneSession(SessionHandle session);
+
   /// Sends a message and returns the model response.
   Future<Message> sendMessage(
     ConversationHandle conversation,
-    String messageJson, {
-    String? extraContextJson,
-    int? maxOutputTokens,
-  });
+    String messageJson,
+    SendOptions options,
+  );
 
-  /// Sends a message and streams response chunks to a callback.
+  /// Completes after the last callback. Failures complete the future with error.
   Future<void> sendMessageWithCallback(
     ConversationHandle conversation,
-    String messageJson, {
-    String? extraContextJson,
-    int? maxOutputTokens,
-    required void Function(Message message) onMessage,
-    required void Function() onDone,
-    required void Function(Object error, StackTrace stackTrace) onError,
-  });
+    String messageJson,
+    SendOptions options,
+    void Function(Message message) onMessage,
+  );
 
   /// Cancels generation for a native conversation.
   void cancelConversation(ConversationHandle conversation);
@@ -121,9 +152,10 @@ abstract interface class LiteRtLmNativeRuntime {
   );
 
   /// Generates session content as a text stream.
-  Stream<String> generateSessionContentStream(
+  Future<void> generateSessionContentStream(
     SessionHandle session,
     List<InputData> inputData,
+    void Function(String text) onText,
   );
 
   /// Cancels generation for a native session.
@@ -145,13 +177,13 @@ abstract interface class LiteRtLmNativeRuntime {
   Future<String> renderPreface(ConversationHandle conversation);
 
   /// Deletes a native conversation handle.
-  void deleteConversation(ConversationHandle conversation);
+  Future<void> deleteConversation(ConversationHandle conversation);
 
   /// Deletes a native session handle.
-  void deleteSession(SessionHandle session);
+  Future<void> deleteSession(SessionHandle session);
 
   /// Deletes a native engine handle.
-  void deleteEngine(EngineHandle engine);
+  Future<void> deleteEngine(EngineHandle engine);
 
   /// Sets the minimum native log severity.
   void setMinimumLogLevel(LogSeverity severity);
@@ -159,9 +191,6 @@ abstract interface class LiteRtLmNativeRuntime {
 
 /// Opaque native engine handle.
 abstract interface class EngineHandle {}
-
-/// Opaque native capabilities handle.
-abstract interface class CapabilitiesHandle {}
 
 /// Opaque native conversation handle.
 abstract interface class ConversationHandle {}

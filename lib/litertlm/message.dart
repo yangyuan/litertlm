@@ -5,10 +5,12 @@ import 'dart:typed_data';
 class Message {
   /// Creates a message.
   const Message({
-    this.role,
+    required this.role,
     this.contents = Contents.empty,
     this.toolCalls = const [],
     this.channels = const {},
+    this.finishReason,
+    this.executorStats,
   });
 
   /// Creates a system message from the given text.
@@ -36,12 +38,16 @@ class Message {
     Contents contents = Contents.empty,
     List<ToolCall> toolCalls = const [],
     Map<String, String> channels = const {},
+    String? finishReason,
+    ExecutorStats? executorStats,
   }) {
     return Message(
       role: Role.model,
       contents: contents,
       toolCalls: toolCalls,
       channels: channels,
+      finishReason: finishReason,
+      executorStats: executorStats,
     );
   }
 
@@ -78,16 +84,21 @@ class Message {
             (key, value) => MapEntry(key, value?.toString() ?? ''),
           )
         : const <String, String>{};
+    final stats = json['executor_stats'];
     return Message(
       role: role,
       contents: Contents.fromJson(json['content']),
       toolCalls: toolCalls,
       channels: channels,
+      finishReason: json['finish_reason'] as String?,
+      executorStats: stats is Map<String, Object?>
+          ? ExecutorStats.fromJson(stats)
+          : null,
     );
   }
 
   /// The role of the message.
-  final Role? role;
+  final Role role;
 
   /// The contents of the message.
   final Contents contents;
@@ -98,17 +109,24 @@ class Message {
   /// The channels of the message.
   final Map<String, String> channels;
 
-  /// Whether this message is the empty stream-completion sentinel.
-  bool get isEmpty =>
-      role == null && contents.isEmpty && toolCalls.isEmpty && channels.isEmpty;
+  /// Why the turn ended. `stop` includes the output limit, `max_tokens`
+  /// indicates context exhaustion, and `appended` means prefill only.
+  /// Treat any non-null value, including future reasons, as end of turn.
+  final String? finishReason;
+
+  /// Optional execution statistics for the completed turn.
+  final ExecutorStats? executorStats;
+
+  /// Whether this message ends a successful turn.
+  bool get isEndOfTurn => finishReason != null;
 
   /// The text content of the message.
   String get text => contents.text;
 
-  /// Converts this message to JSON-compatible values.
+  /// Serializes the message for a prompt, excluding response-only metadata.
   Map<String, Object?> toJson() {
     return {
-      if (role case final role?) 'role': role.jsonName,
+      'role': role.jsonName,
       if (!contents.isEmpty) 'content': contents.toJson(),
       if (toolCalls.isNotEmpty)
         'tool_calls': toolCalls.map((toolCall) => toolCall.toJson()).toList(),
@@ -118,6 +136,54 @@ class Message {
 
   @override
   String toString() => text;
+}
+
+/// Execution statistics from the final round of a turn.
+class ExecutorStats {
+  /// Creates statistics for a module and its submodules.
+  const ExecutorStats({
+    this.moduleName = '',
+    this.metrics = const {},
+    this.latenciesInMicroseconds = const {},
+    this.substats = const [],
+  });
+
+  /// Reads the extensible LiteRT-LM executor statistics format.
+  factory ExecutorStats.fromJson(Map<String, Object?> json) {
+    final metrics = json['metrics'];
+    final latencies = json['latencies_us'];
+    final substats = json['substats'];
+    return ExecutorStats(
+      moduleName: json['module_name'] as String? ?? '',
+      metrics: {
+        if (metrics is Map<String, Object?>)
+          for (final entry in metrics.entries)
+            if (entry.value case final num value) entry.key: value,
+      },
+      latenciesInMicroseconds: {
+        if (latencies is Map<String, Object?>)
+          for (final entry in latencies.entries)
+            if (entry.value case final int value) entry.key: value,
+      },
+      substats: [
+        if (substats is List<Object?>)
+          for (final item in substats.whereType<Map<String, Object?>>())
+            ExecutorStats.fromJson(item),
+      ],
+    );
+  }
+
+  /// Name of the module reporting these statistics.
+  final String moduleName;
+
+  /// Executor-specific counters and measurements.
+  final Map<String, num> metrics;
+
+  /// Executor-specific durations in microseconds.
+  final Map<String, int> latenciesInMicroseconds;
+
+  /// Statistics for the module's children.
+  final List<ExecutorStats> substats;
 }
 
 /// Represents a collection of content items.

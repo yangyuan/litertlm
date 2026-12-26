@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:litertlm_example/model/asset.dart';
@@ -50,21 +51,16 @@ void main() {
   });
 
   testWidgets('round-trips nullable experimental flags', (tester) async {
-    final previousSpeculativeDecoding =
-        ExperimentalFlags.enableSpeculativeDecoding;
     final previousFilterChannelContent =
         ExperimentalFlags.filterChannelContentFromKvCache;
     final previousVisualTokenBudget = ExperimentalFlags.visualTokenBudget;
     addTearDown(() {
-      ExperimentalFlags.enableSpeculativeDecoding = previousSpeculativeDecoding;
       ExperimentalFlags.filterChannelContentFromKvCache =
           previousFilterChannelContent;
       ExperimentalFlags.visualTokenBudget = previousVisualTokenBudget;
     });
 
     for (final value in <bool?>[null, false, true, null]) {
-      ExperimentalFlags.enableSpeculativeDecoding = value;
-      expect(ExperimentalFlags.enableSpeculativeDecoding, value);
       ExperimentalFlags.filterChannelContentFromKvCache = value;
       expect(ExperimentalFlags.filterChannelContentFromKvCache, value);
     }
@@ -75,51 +71,20 @@ void main() {
   });
 
   testWidgets('rejects unsupported engine configuration', (tester) async {
-    if (kIsWeb) {
-      expect(
-        () => Engine(
-          engineConfig: const EngineConfig(
-            modelPath: 'unused',
-            visionBackend: Backend.cpu(),
-          ),
-        ),
-        throwsUnsupportedError,
-      );
-      expect(
-        () => Engine(
-          engineConfig: const EngineConfig(
-            modelPath: 'unused',
-            audioBackend: Backend.cpu(),
-          ),
-        ),
-        throwsUnsupportedError,
-      );
-      expect(
-        () => Engine(
-          engineConfig: const EngineConfig(
-            modelPath: 'unused',
-            cacheDir: 'unused',
-          ),
-        ),
-        throwsUnsupportedError,
-      );
-    }
-    if (kIsWeb || defaultTargetPlatform == TargetPlatform.android) {
-      expect(
-        () => Engine(
-          engineConfig: const EngineConfig(modelPath: 'unused', loraRank: 4),
-        ),
-        throwsUnsupportedError,
-      );
-      expect(
-        () => Engine(
-          engineConfig: const EngineConfig(
-            modelPath: 'unused',
-            audioLoraRank: 4,
-          ),
-        ),
-        throwsUnsupportedError,
-      );
+    final configs = [
+      if (kIsWeb) const EngineConfig(modelPath: 'unused', cacheDir: 'unused'),
+      if (kIsWeb || defaultTargetPlatform == TargetPlatform.android) ...[
+        const EngineConfig(modelPath: 'unused', loraRank: 4),
+        const EngineConfig(modelPath: 'unused', audioLoraRank: 4),
+      ],
+    ];
+    for (final config in configs) {
+      final engine = Engine(engineConfig: config);
+      try {
+        await expectLater(engine.initialize(), throwsUnsupportedError);
+      } finally {
+        await engine.dispose();
+      }
     }
   });
 
@@ -142,15 +107,12 @@ void main() {
           systemMessage: Message.system('You are a helpful assistant.'),
         ),
       );
-      if (kIsWeb) {
-        await expectLater(conversation.renderPreface(), throwsUnsupportedError);
-      } else {
-        expect(
-          await conversation.renderPreface(),
-          contains('You are a helpful assistant.'),
-        );
-      }
+      expect(
+        await conversation.renderPreface(),
+        contains('You are a helpful assistant.'),
+      );
       final response = await conversation.sendMessage(Message.user('Hello'));
+      expect(response.finishReason, isNotNull);
       expect(response.text.length, greaterThan(5));
       if (!kIsWeb) {
         expect(await conversation.getTokenCount(), greaterThan(0));
@@ -270,6 +232,7 @@ void main() {
       conversation = await engine.createConversation();
       final response = await conversation.sendMessage(Message.user('Hello'));
       expect(response.text.length, greaterThan(5));
+      ExperimentalFlags.enableBenchmark = false;
       final info = await conversation.getBenchmarkInfo();
       expect(info.initTimeInSecond, greaterThanOrEqualTo(0));
       expect(info.timeToFirstTokenInSecond, greaterThanOrEqualTo(0));
@@ -277,9 +240,6 @@ void main() {
       expect(info.lastDecodeTokenCount, greaterThan(0));
       expect(info.lastPrefillTokensPerSecond, greaterThan(0));
       expect(info.lastDecodeTokensPerSecond, greaterThan(0));
-    } on UnsupportedError {
-      if (kIsWeb || defaultTargetPlatform == TargetPlatform.android) return;
-      rethrow;
     } finally {
       ExperimentalFlags.enableBenchmark = false;
       await conversation?.dispose();
@@ -304,16 +264,18 @@ void main() {
       conversation = await engine.createConversation(
         const ConversationConfig(),
       );
-      var streamedChunkCount = 0;
-      final streamedResponse = await conversation
+      final chunks = await conversation
           .sendMessageStream(Message.user('How are you'))
-          .map((message) {
-            streamedChunkCount += 1;
-            return message.text;
-          })
-          .join();
-      expect(streamedChunkCount, 7);
-      expect(streamedResponse, 'Ꮝgdockdict इक इक इकद्दा');
+          .toList();
+      expect(chunks.where((message) => message.isEndOfTurn), hasLength(1));
+      expect(chunks.last.isEndOfTurn, isTrue);
+      expect(chunks.last.contents.isEmpty, isTrue);
+      expect(
+        chunks.map((chunk) => chunk.text).join(),
+        'stöstöstöstöstö mengenal',
+      );
+      expect(conversation.isAlive, isTrue);
+      expect(await conversation.getTokenCount(), greaterThan(0));
     } finally {
       await conversation?.dispose();
       await engine.dispose();
@@ -337,19 +299,13 @@ void main() {
       conversation = await engine.createConversation(
         const ConversationConfig(),
       );
-      final streamedChunks = <String>[];
+      final streamedChunks = <Message>[];
       Object? callbackError;
-      var isMessageDone = false;
       var isDone = false;
       await conversation.sendMessageWithCallback(
         Message.user('How are you'),
         MessageCallback.from(
-          onMessage: (message) {
-            streamedChunks.add(message.text);
-          },
-          onMessageDone: () {
-            isMessageDone = true;
-          },
+          onMessage: streamedChunks.add,
           onDone: () {
             isDone = true;
           },
@@ -358,11 +314,13 @@ void main() {
           },
         ),
       );
-      expect(isMessageDone, isTrue);
       expect(isDone, isTrue);
       expect(callbackError, isNull);
-      expect(streamedChunks.length, 6);
-      expect(streamedChunks.join(), 'Ꮝgdockdict इक इक इकद्दा');
+      expect(streamedChunks.last.isEndOfTurn, isTrue);
+      expect(
+        streamedChunks.map((message) => message.text).join(),
+        'stöstöstöstöstö mengenal',
+      );
     } finally {
       await conversation?.dispose();
       await engine.dispose();
@@ -393,20 +351,27 @@ void main() {
     final engine = Engine(
       engineConfig: EngineConfig(
         modelPath: modelPath,
-        backend: Backend.cpu(),
-        visionBackend: Backend.cpu(),
+        backend: kIsWeb ? Backend.gpu() : Backend.cpu(),
+        visionBackend: kIsWeb ? Backend.gpu() : Backend.cpu(),
       ),
     );
     Conversation? conversation;
     try {
       await engine.initialize();
       conversation = await engine.createConversation();
-      ExperimentalFlags.visualTokenBudget = 140;
+      if (!kIsWeb) ExperimentalFlags.visualTokenBudget = 140;
       final response = await conversation.sendMessage(
         Message.userContents(
           Contents([
             Content.text('Describe this image.'),
-            Content.imageFile(imagePath),
+            if (kIsWeb)
+              Content.imageBytes(
+                (await rootBundle.load(
+                  'assets/images/colored_rect_163_586_615_957.jpg',
+                )).buffer.asUint8List(),
+              )
+            else
+              Content.imageFile(imagePath),
           ]),
         ),
       );
@@ -427,8 +392,8 @@ void main() {
     final engine = Engine(
       engineConfig: EngineConfig(
         modelPath: modelPath,
-        backend: Backend.cpu(),
-        audioBackend: Backend.cpu(threadCount: 2),
+        backend: kIsWeb ? Backend.gpu() : Backend.cpu(),
+        audioBackend: kIsWeb ? Backend.cpu() : Backend.cpu(threadCount: 2),
       ),
     );
     Conversation? conversation;
@@ -438,7 +403,14 @@ void main() {
       final response = await conversation.sendMessage(
         Message.userContents(
           Contents([
-            Content.audioFile(audioPath),
+            if (kIsWeb)
+              Content.audioBytes(
+                (await rootBundle.load(
+                  'assets/audio/have_a_wonderful_day.wav',
+                )).buffer.asUint8List(),
+              )
+            else
+              Content.audioFile(audioPath),
             Content.text('Describe this audio. What does it say?'),
           ]),
         ),
@@ -455,7 +427,10 @@ void main() {
       'assets/models/gemma-4-E2B-it.litertlm',
     );
     final engine = Engine(
-      engineConfig: EngineConfig(modelPath: modelPath, backend: Backend.cpu()),
+      engineConfig: EngineConfig(
+        modelPath: modelPath,
+        backend: kIsWeb ? Backend.gpu() : Backend.cpu(),
+      ),
     );
     Conversation? conversation;
     try {
@@ -482,7 +457,10 @@ void main() {
       'assets/models/gemma-4-E2B-it.litertlm',
     );
     final engine = Engine(
-      engineConfig: EngineConfig(modelPath: modelPath, backend: Backend.cpu()),
+      engineConfig: EngineConfig(
+        modelPath: modelPath,
+        backend: kIsWeb ? Backend.gpu() : Backend.cpu(),
+      ),
     );
     Conversation? conversation;
     try {
@@ -542,7 +520,10 @@ void main() {
       'assets/models/gemma-4-E2B-it.litertlm',
     );
     final engine = Engine(
-      engineConfig: EngineConfig(modelPath: modelPath, backend: Backend.cpu()),
+      engineConfig: EngineConfig(
+        modelPath: modelPath,
+        backend: kIsWeb ? Backend.gpu() : Backend.cpu(),
+      ),
     );
     Conversation? conversation;
     try {
@@ -571,7 +552,10 @@ void main() {
       'assets/models/gemma-4-E2B-it.litertlm',
     );
     final engine = Engine(
-      engineConfig: EngineConfig(modelPath: modelPath, backend: Backend.cpu()),
+      engineConfig: EngineConfig(
+        modelPath: modelPath,
+        backend: kIsWeb ? Backend.gpu() : Backend.cpu(),
+      ),
     );
     final weatherTool = _WeatherTool();
     Conversation? conversation;
@@ -586,6 +570,48 @@ void main() {
       expect(weatherTool.wasExecuted, isTrue);
       expect(weatherTool.lastArguments, isNotNull);
       expect(response.toolCalls, isEmpty);
+    } finally {
+      await conversation?.dispose();
+      await engine.dispose();
+    }
+  });
+
+  testWidgets('runs inference streaming tool call auto', (tester) async {
+    final modelPath = await resolveModelAssetPath(
+      'assets/models/gemma-4-E2B-it.litertlm',
+    );
+    final engine = Engine(
+      engineConfig: EngineConfig(
+        modelPath: modelPath,
+        backend: kIsWeb ? Backend.gpu() : Backend.cpu(),
+      ),
+    );
+    final weatherTool = _WeatherTool();
+    Conversation? conversation;
+    try {
+      await engine.initialize();
+      conversation = await engine.createConversation(
+        ConversationConfig(automaticToolCalling: true, tools: [weatherTool]),
+      );
+      final messages = await conversation
+          .sendMessageStream(Message.user('Use get_weather for Mountain View.'))
+          .toList();
+      expect(weatherTool.wasExecuted, isTrue);
+      final callIndex = messages.indexWhere(
+        (message) => message.toolCalls.isNotEmpty,
+      );
+      final resultIndex = messages.indexWhere(
+        (message) => message.role == Role.tool,
+      );
+      expect(callIndex, isNonNegative);
+      expect(resultIndex, greaterThan(callIndex));
+      expect(messages[callIndex].toolCalls.first.name, 'get_weather');
+      final result =
+          messages[resultIndex].contents.values.first as ToolResponseContent;
+      expect(result.name, 'get_weather');
+      expect(result.response, containsPair('temperature', 72));
+      expect(messages.where((message) => message.isEndOfTurn), hasLength(1));
+      expect(messages.last.isEndOfTurn, isTrue);
     } finally {
       await conversation?.dispose();
       await engine.dispose();
@@ -616,13 +642,108 @@ void main() {
     }
   });
 
+  testWidgets('creates conversations in parallel', (tester) async {
+    final modelPath = await resolveModelAssetPath(
+      'assets/models/test_lm.litertlm',
+    );
+    final engine = Engine(
+      engineConfig: EngineConfig(
+        modelPath: modelPath,
+        backend: Backend.cpu(),
+        maxNumTokens: 10,
+      ),
+    );
+    var conversations = <Conversation>[];
+    try {
+      await engine.initialize();
+      conversations = await Future.wait([
+        engine.createConversation(),
+        engine.createConversation(),
+      ]);
+      for (final conversation in conversations) {
+        final response = await conversation.sendMessage(Message.user('Hello'));
+        expect(response.text, isNotEmpty);
+      }
+      await expectLater(engine.dispose(), throwsA(isA<LiteRtLmException>()));
+      await conversations.first.dispose();
+      await expectLater(engine.dispose(), throwsA(isA<LiteRtLmException>()));
+    } finally {
+      for (final conversation in conversations) {
+        await conversation.dispose();
+      }
+      await engine.dispose();
+    }
+  });
+
+  testWidgets('clones conversation', (tester) async {
+    final modelPath = await resolveModelAssetPath(
+      'assets/models/test_lm.litertlm',
+    );
+    final engine = Engine(
+      engineConfig: EngineConfig(
+        modelPath: modelPath,
+        backend: Backend.cpu(),
+        maxNumTokens: 20,
+      ),
+    );
+    Conversation? conversation;
+    Conversation? cloned;
+    try {
+      await engine.initialize();
+      conversation = await engine.createConversation(
+        const ConversationConfig(maxOutputTokens: 2),
+      );
+      await conversation.sendMessage(Message.user('Hello'));
+      final tokenCount = await conversation.getTokenCount();
+      cloned = await conversation.clone();
+      await conversation.dispose();
+      expect(await cloned.getTokenCount(), tokenCount);
+      final response = await cloned.sendMessage(Message.user('world'));
+      expect(response.text, isNotEmpty);
+    } finally {
+      await cloned?.dispose();
+      await conversation?.dispose();
+      await engine.dispose();
+    }
+  });
+
+  testWidgets('cancels inference stream', (tester) async {
+    final modelPath = await resolveModelAssetPath(
+      'assets/models/test_lm.litertlm',
+    );
+    final engine = Engine(
+      engineConfig: EngineConfig(
+        modelPath: modelPath,
+        backend: Backend.cpu(),
+        maxNumTokens: 10,
+      ),
+    );
+    Conversation? conversation;
+    try {
+      await engine.initialize();
+      conversation = await engine.createConversation();
+      final cancelled = expectLater(
+        conversation.sendMessageStream(Message.user('Hello')).toList(),
+        throwsA(isA<LiteRtLmException>()),
+      );
+      await conversation.cancel();
+      await cancelled;
+      expect(conversation.isAlive, isFalse);
+      await expectLater(
+        conversation.sendMessage(Message.user('Hello')),
+        throwsA(isA<LiteRtLmException>()),
+      );
+    } finally {
+      await conversation?.dispose();
+      await engine.dispose();
+    }
+  });
+
   testWidgets('checks model capabilities', (tester) async {
     final modelPath = await resolveModelAssetPath(
       'assets/models/test_lm.litertlm',
     );
-    if (kIsWeb ||
-        defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.linux) {
+    if (kIsWeb) {
       expect(() => Capabilities(modelPath), throwsUnsupportedError);
       return;
     }
@@ -681,7 +802,7 @@ void main() {
       ),
     );
     const channelConfig = ConversationConfig(
-      channels: [Channel(channelName: 'thought', start: 'Ꮝg', end: ' ')],
+      channels: [Channel(channelName: 'thought', start: 'stö', end: ' ')],
     );
     Conversation? conversation;
     try {
@@ -691,8 +812,8 @@ void main() {
         final response = await conversation.sendMessage(
           Message.user('How are you'),
         );
-        expect(response.text, 'इक इक इकद्दा');
-        expect(response.channels['thought'], 'dockdict');
+        expect(response.text, 'mengenal');
+        expect(response.channels['thought'], 'stöstöstöstö');
       } else {
         await expectLater(
           engine.createConversation(channelConfig),

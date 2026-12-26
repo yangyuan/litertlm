@@ -1,3 +1,10 @@
+import '../native/runtime.dart';
+
+/// Sets the minimum log level for the LiteRT-LM library.
+void setMinimumLogLevel(LogSeverity severity) {
+  LiteRtLmNativeRuntime.instance.setMinimumLogLevel(severity);
+}
+
 /// Log severity for the native LiteRT-LM library.
 enum LogSeverity {
   /// Verbose log severity.

@@ -13,15 +13,19 @@ constexpr std::size_t kOperationCount = 3;
 
 using CreateEngine = jlong(JNICALL*)(
     JNIEnv*, jobject, jstring, jstring, jstring, jstring, jint, jint, jstring,
-  jboolean, jobject, jstring, jstring, jstring, jint, jint, jint);
-using CreateBenchmark = jlong(JNICALL*)(JNIEnv*, jobject, jstring, jstring,
-                                        jint, jint, jstring, jstring, jobject);
+    jboolean, jobject, jstring, jstring, jstring, jint, jint, jint, jint,
+    jobject, jobject, jobject, jobject, jobject, jobject, jobject, jobject);
+using CreateBenchmark = jlong(JNICALL*)(
+    JNIEnv*, jobject, jstring, jstring, jstring, jstring, jint, jint, jstring,
+    jstring, jstring, jstring, jobject, jobject, jint, jobject, jobject,
+    jobject, jobject, jobject, jobject, jobject);
 using CreateConversation = jlong(JNICALL*)(
     JNIEnv*, jobject, jlong, jobject, jstring, jstring, jstring, jstring,
     jboolean, jobject, jstring, jstring, jstring, jboolean, jint, jobject,
-    jboolean);
-using CreateSession = jlong(JNICALL*)(JNIEnv*, jobject, jlong, jobject,
-                                      jstring, jstring);
+    jboolean, jobject, jobject, jobject);
+using CreateSession = jlong(JNICALL*)(
+    JNIEnv*, jobject, jlong, jobject, jstring, jstring, jobject, jobject,
+    jobject, jobject, jobject);
 
 CreateEngine original_create_engine = nullptr;
 CreateBenchmark original_create_benchmark = nullptr;
@@ -133,7 +137,10 @@ jlong JNICALL GuardedCreateEngine(
     jobject enable_speculative_decoding, jstring main_npu_library_dir,
     jstring vision_npu_library_dir, jstring audio_npu_library_dir,
     jint main_backend_num_threads, jint audio_backend_num_threads,
-    jint max_vision_tokens_per_image) noexcept {
+    jint max_vision_tokens_per_image, jint activation_data_type,
+    jobject enable_ynnpack, jobject speculative_mode, jobject lenience,
+    jobject gpu_use_ir_model, jobject neon_sampling, jobject hw_masking,
+    jobject hw_cache_update, jobject hw_ple) noexcept {
   return Guard(env, receiver, litertlm::kEngineInitialization,
                original_create_engine,
                model_path, backend, vision_backend, audio_backend,
@@ -141,18 +148,27 @@ jlong JNICALL GuardedCreateEngine(
                enable_speculative_decoding, main_npu_library_dir,
                vision_npu_library_dir, audio_npu_library_dir,
                main_backend_num_threads, audio_backend_num_threads,
-               max_vision_tokens_per_image);
+               max_vision_tokens_per_image, activation_data_type, enable_ynnpack,
+               speculative_mode, lenience, gpu_use_ir_model, neon_sampling,
+               hw_masking, hw_cache_update, hw_ple);
 }
 
 jlong JNICALL GuardedCreateBenchmark(
     JNIEnv* env, jobject receiver, jstring model_path, jstring backend,
-    jint prefill_tokens, jint decode_tokens, jstring cache_dir,
-    jstring main_npu_library_dir,
-    jobject enable_speculative_decoding) noexcept {
+    jstring vision_backend, jstring audio_backend, jint prefill_tokens,
+    jint decode_tokens, jstring cache_dir, jstring main_npu_library_dir,
+    jstring vision_npu_library_dir, jstring audio_npu_library_dir,
+    jobject enable_speculative_decoding, jobject enable_ynnpack,
+    jint max_num_tokens, jobject speculative_mode, jobject lenience,
+    jobject gpu_use_ir_model, jobject neon_sampling, jobject hw_masking,
+    jobject hw_cache_update, jobject hw_ple) noexcept {
   return Guard(env, receiver, litertlm::kEngineInitialization,
-               original_create_benchmark, model_path, backend, prefill_tokens,
-               decode_tokens, cache_dir, main_npu_library_dir,
-               enable_speculative_decoding);
+               original_create_benchmark, model_path, backend, vision_backend,
+               audio_backend, prefill_tokens, decode_tokens, cache_dir,
+               main_npu_library_dir, vision_npu_library_dir, audio_npu_library_dir,
+               enable_speculative_decoding, enable_ynnpack, max_num_tokens,
+               speculative_mode, lenience, gpu_use_ir_model, neon_sampling,
+               hw_masking, hw_cache_update, hw_ple);
 }
 
 jlong JNICALL GuardedCreateConversation(
@@ -163,7 +179,8 @@ jlong JNICALL GuardedCreateConversation(
     jstring overwrite_prompt_template, jstring lora_path,
     jstring audio_lora_path, jboolean prefill_preface_on_init,
     jint max_output_tokens, jobject thinking_config,
-    jboolean enable_response_format) noexcept {
+    jboolean enable_response_format, jobject enable_speculative_decoding,
+    jobject speculative_mode, jobject lenience) noexcept {
   return Guard(
       env, receiver, litertlm::kConversationCreation,
       original_create_conversation,
@@ -171,15 +188,20 @@ jlong JNICALL GuardedCreateConversation(
       extra_context_json, enable_constrained_decoding,
       filter_channel_content_from_kv_cache, overwrite_prompt_template,
       lora_path, audio_lora_path, prefill_preface_on_init, max_output_tokens,
-      thinking_config, enable_response_format);
+      thinking_config, enable_response_format, enable_speculative_decoding,
+      speculative_mode, lenience);
 }
 
-jlong JNICALL GuardedCreateSession(JNIEnv* env, jobject receiver, jlong engine,
-                                   jobject sampler_config, jstring lora_path,
-                                   jstring audio_lora_path) noexcept {
+jlong JNICALL GuardedCreateSession(
+    JNIEnv* env, jobject receiver, jlong engine, jobject sampler_config,
+    jstring lora_path, jstring audio_lora_path, jobject enable_speculative_decoding,
+    jobject speculative_mode, jobject lenience, jobject max_output_tokens,
+    jobject apply_prompt_template) noexcept {
   return Guard(env, receiver, litertlm::kSessionCreation,
                original_create_session,
-               engine, sampler_config, lora_path, audio_lora_path);
+               engine, sampler_config, lora_path, audio_lora_path,
+               enable_speculative_decoding, speculative_mode, lenience,
+               max_output_tokens, apply_prompt_template);
 }
 
 }  // namespace
@@ -224,19 +246,33 @@ Java_org_rockstudio_litertlm_LiteRtLmJniNativeGuard_install(JNIEnv* env,
   JNINativeMethod methods[] = {
       {const_cast<char*>("nativeCreateEngine"),
        const_cast<char*>(
-         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IILjava/lang/String;ZLjava/lang/Boolean;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;III)J"),
+           "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+           "IILjava/lang/String;ZLjava/lang/Boolean;Ljava/lang/String;Ljava/lang/String;"
+           "Ljava/lang/String;IIIILjava/lang/Boolean;Ljava/lang/Integer;Ljava/lang/Float;"
+           "Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;"
+           "Ljava/lang/Boolean;)J"),
        reinterpret_cast<void*>(&GuardedCreateEngine)},
       {const_cast<char*>("nativeCreateBenchmark"),
        const_cast<char*>(
-           "(Ljava/lang/String;Ljava/lang/String;IILjava/lang/String;Ljava/lang/String;Ljava/lang/Boolean;)J"),
+           "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+           "IILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+           "Ljava/lang/Boolean;Ljava/lang/Boolean;ILjava/lang/Integer;Ljava/lang/Float;"
+           "Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;Ljava/lang/Boolean;"
+           "Ljava/lang/Boolean;)J"),
        reinterpret_cast<void*>(&GuardedCreateBenchmark)},
       {const_cast<char*>("nativeCreateConversation"),
        const_cast<char*>(
-           "(JLcom/google/ai/edge/litertlm/SamplerConfig;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/Boolean;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZILcom/google/ai/edge/litertlm/ThinkingConfig;Z)J"),
+           "(JLcom/google/ai/edge/litertlm/SamplerConfig;Ljava/lang/String;"
+           "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZLjava/lang/Boolean;"
+           "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZI"
+           "Lcom/google/ai/edge/litertlm/ThinkingConfig;ZLjava/lang/Boolean;"
+           "Ljava/lang/Integer;Ljava/lang/Float;)J"),
        reinterpret_cast<void*>(&GuardedCreateConversation)},
       {const_cast<char*>("nativeCreateSession"),
        const_cast<char*>(
-           "(JLcom/google/ai/edge/litertlm/SamplerConfig;Ljava/lang/String;Ljava/lang/String;)J"),
+           "(JLcom/google/ai/edge/litertlm/SamplerConfig;Ljava/lang/String;"
+           "Ljava/lang/String;Ljava/lang/Boolean;Ljava/lang/Integer;Ljava/lang/Float;"
+           "Ljava/lang/Integer;Ljava/lang/Boolean;)J"),
        reinterpret_cast<void*>(&GuardedCreateSession)},
   };
 

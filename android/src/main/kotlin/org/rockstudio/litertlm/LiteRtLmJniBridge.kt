@@ -3,7 +3,6 @@ package org.rockstudio.litertlm
 import android.util.Base64
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.BenchmarkInfo
-import com.google.ai.edge.litertlm.Capabilities
 import com.google.ai.edge.litertlm.Channel
 import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
@@ -11,6 +10,7 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExecutorStats
 import com.google.ai.edge.litertlm.ExperimentalApi
 import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.InputData
@@ -18,11 +18,17 @@ import com.google.ai.edge.litertlm.LogSeverity
 import com.google.ai.edge.litertlm.LoraConfig
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
+import com.google.ai.edge.litertlm.Modality
+import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.OpenApiTool
+import com.google.ai.edge.litertlm.ResponseFormat
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.Session
 import com.google.ai.edge.litertlm.SessionConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingMode
 import com.google.ai.edge.litertlm.ToolCall
+import com.google.ai.edge.litertlm.ToolChoice
 import com.google.ai.edge.litertlm.benchmark as runBenchmark
 import com.google.ai.edge.litertlm.tool
 import org.json.JSONArray
@@ -42,33 +48,54 @@ object LiteRtLmJniBridge {
         maxNumTokens: Int,
         maxNumImages: Int,
         cacheDir: String,
+        speculativeDecodingJson: String,
     ): Engine {
         return Engine(
             EngineConfig(
                 modelPath = modelPath,
-                backend = parseBackend(backend),
+                backend = backend.takeIf { it.isNotEmpty() }?.let(::parseBackend),
                 visionBackend = visionBackend.takeIf { it.isNotEmpty() }?.let(::parseBackend),
                 audioBackend = audioBackend.takeIf { it.isNotEmpty() }?.let(::parseBackend),
                 maxNumTokens = maxNumTokens.takeUnless { it == Int.MIN_VALUE },
                 maxNumImages = maxNumImages.takeUnless { it == Int.MIN_VALUE },
                 cacheDir = cacheDir.takeIf { it.isNotEmpty() },
+                speculativeDecodingConfig = speculativeDecodingJson.takeIf { it.isNotEmpty() }
+                    ?.let { parseSpeculation(JSONObject(it)) },
             ),
         )
     }
 
     @JvmStatic
-    fun createCapabilities(modelPath: String): Capabilities {
-        return Capabilities(modelPath)
-    }
-
-    @JvmStatic
-    fun hasSpeculativeDecodingSupport(capabilities: Capabilities): Boolean {
-        return capabilities.hasSpeculativeDecodingSupport()
-    }
-
-    @JvmStatic
-    fun deleteCapabilities(capabilities: Capabilities) {
-        capabilities.close()
+    fun loadModelInfo(modelPath: String): String {
+        return ModelInfo.from(modelPath).use { info ->
+            val llm = info as? ModelInfo.Llm
+            val inputs = info.inputModalities()
+            JSONObject().apply {
+                put("modelType", info.modelType.value)
+                put("minRuntimeVersion", info.minRuntimeVersion())
+                put("maxContextTokens", info.maxContextTokens().takeIf { it > 0 })
+                put("isDynamicContext", info.isDynamicContext())
+                put("maxVisionTokenBudget", info.maxVisionTokenBudget().takeIf { it >= 0 })
+                put("hasSpeculativeDecodingSupport", llm?.hasSpeculativeDecodingSupport() == true)
+                put("supportsThinking", llm?.supportsThinking() == true)
+                put("supportsFunctionCalling", llm?.supportsFunctionCalling() == true)
+                llm?.defaultSamplerParams()?.let { sampler ->
+                    put("defaultSamplerParams", JSONObject().apply {
+                        put("type", sampler.type)
+                        put("topK", sampler.topK)
+                        put("topP", sampler.topP.toDouble())
+                        put("temperature", sampler.temperature.toDouble())
+                    })
+                }
+                fun addBackends(modality: Modality) {
+                    put(modality.name.lowercase(), JSONArray(info.supportedBackends(modality).map { it.value }))
+                }
+                if (inputs.text) addBackends(Modality.TEXT)
+                if (inputs.vision) addBackends(Modality.VISION)
+                if (inputs.audio) addBackends(Modality.AUDIO)
+                if (inputs.video) addBackends(Modality.VIDEO)
+            }.toString()
+        }
     }
 
     @JvmStatic
@@ -107,16 +134,24 @@ object LiteRtLmJniBridge {
     }
 
     @JvmStatic
+    fun cloneConversation(conversation: Conversation): Conversation = conversation.clone()
+
+    @JvmStatic
+    fun cloneSession(session: Session): Session = session.clone()
+
+    @JvmStatic
     fun sendMessage(
         conversation: Conversation,
         messageJson: String,
-        extraContextJson: String,
-        maxOutputTokens: Int,
+        optionsJson: String,
     ): String {
+        val options = JSONObject(optionsJson)
         val response = conversation.sendMessage(
             message = parseMessage(JSONObject(messageJson)),
-            extraContext = parseMap(extraContextJson),
-            maxOutputToken = maxOutputTokens.takeUnless { it == Int.MIN_VALUE },
+            extraContext = parseMap(options.optJSONObject("extraContext")),
+            maxOutputToken = options.optIntOrNull("maxOutputTokens"),
+            toolChoice = parseToolChoice(options.opt("toolChoice")),
+            responseFormat = parseResponseFormat(options),
         )
         return messageToJson(response)
     }
@@ -125,17 +160,49 @@ object LiteRtLmJniBridge {
     fun sendMessageStream(
         conversation: Conversation,
         messageJson: String,
-        extraContextJson: String,
-        maxOutputTokens: Int,
+        optionsJson: String,
         callback: MessageCallback,
     ) {
-        conversation.sendMessageAsync(
+        val options = JSONObject(optionsJson)
+        conversation.sendMessageStream(
             message = parseMessage(JSONObject(messageJson)),
             callback = callback,
-            extraContext = parseMap(extraContextJson),
-            maxOutputToken = maxOutputTokens.takeUnless { it == Int.MIN_VALUE },
+            extraContext = parseMap(options.optJSONObject("extraContext")),
+            maxOutputToken = options.optIntOrNull("maxOutputTokens"),
+            toolChoice = parseToolChoice(options.opt("toolChoice")),
+            responseFormat = parseResponseFormat(options),
         )
     }
+
+    private fun parseToolChoice(value: Any?): ToolChoice? = when (value) {
+        null -> null
+        "auto" -> ToolChoice.Auto
+        "none" -> ToolChoice.None
+        "required" -> ToolChoice.Required
+        is JSONObject -> when (value.getString("type")) {
+            "function" -> ToolChoice.ForcedFunction(value.getJSONObject("function").getString("name"))
+            "allowed_tools" -> {
+                val allowed = value.getJSONObject("allowed_tools")
+                val tools = allowed.getJSONArray("tools")
+                ToolChoice.AllowedTools(
+                    names = List(tools.length()) {
+                        tools.getJSONObject(it).getJSONObject("function").getString("name")
+                    },
+                    required = allowed.getString("mode") == "required",
+                )
+            }
+            else -> throw IllegalArgumentException("Unknown tool choice type.")
+        }
+        else -> throw IllegalArgumentException("Unknown tool choice.")
+    }
+
+    private fun parseResponseFormat(options: JSONObject): ResponseFormat? =
+        when (options.optIntOrNull("constraintType")) {
+            null -> null
+            1 -> ResponseFormat.regex(options.getString("constraint"))
+            2 -> ResponseFormat.json(options.getString("constraint"))
+            else -> throw IllegalArgumentException("Unknown response format.")
+        }
 
     @JvmStatic
     fun runSessionPrefill(session: Session, inputDataJson: String) {
@@ -170,6 +237,8 @@ object LiteRtLmJniBridge {
     fun messageToJson(message: Message): String {
         return JSONObject().apply {
             put("role", message.role.value)
+            put("finish_reason", message.finishReason)
+            put("executor_stats", message.executorStats?.let(::statsToJson))
             if (message.contents.contents.isNotEmpty()) {
                 put("content", contentsToJson(message.contents))
             }
@@ -182,6 +251,13 @@ object LiteRtLmJniBridge {
                 put("channels", JSONObject(message.channels))
             }
         }.toString()
+    }
+
+    private fun statsToJson(stats: ExecutorStats): JSONObject = JSONObject().apply {
+        put("module_name", stats.moduleName)
+        put("metrics", JSONObject(stats.metrics))
+        put("latencies_us", JSONObject(stats.latenciesInMicroseconds))
+        put("substats", JSONArray(stats.substats.map(::statsToJson)))
     }
 
     @JvmStatic
@@ -203,6 +279,8 @@ object LiteRtLmJniBridge {
     private fun benchmarkInfoToJson(benchmarkInfo: BenchmarkInfo): String {
         return JSONObject().apply {
             put("initTimeInSecond", benchmarkInfo.initTimeInSecond)
+            put("initToFirstTokenTimeInSecond", benchmarkInfo.initToFirstTokenTimeInSecond)
+            put("maxNumTokens", benchmarkInfo.maxNumTokens)
             put("timeToFirstTokenInSecond", benchmarkInfo.timeToFirstTokenInSecond)
             put("lastPrefillTokenCount", benchmarkInfo.lastPrefillTokenCount)
             put("lastDecodeTokenCount", benchmarkInfo.lastDecodeTokenCount)
@@ -269,18 +347,6 @@ object LiteRtLmJniBridge {
 
     @JvmStatic
     @OptIn(ExperimentalApi::class)
-    fun getEnableSpeculativeDecoding(): Int? {
-        return ExperimentalFlags.enableSpeculativeDecoding?.let { if (it) 1 else 0 }
-    }
-
-    @JvmStatic
-    @OptIn(ExperimentalApi::class)
-    fun setEnableSpeculativeDecoding(value: Int?) {
-        ExperimentalFlags.enableSpeculativeDecoding = value?.let { it != 0 }
-    }
-
-    @JvmStatic
-    @OptIn(ExperimentalApi::class)
     fun getEnableConversationConstrainedDecoding(): Int {
         return if (ExperimentalFlags.enableConversationConstrainedDecoding) 1 else 0
     }
@@ -335,19 +401,19 @@ object LiteRtLmJniBridge {
     private fun parseConversationConfig(configJson: String): ConversationConfig {
         val json = JSONObject(configJson.ifBlank { "{}" })
         val systemMessage = json.optJSONObject("systemMessage")
-        val sessionConfig = json.optJSONObject("sessionConfig")
         return ConversationConfig(
             systemInstruction = systemMessage?.let { parseMessage(it).contents },
             initialMessages = parseMessages(json.optJSONArray("initialMessages")),
             tools = parseTools(json.optJSONArray("tools")),
             extraContext = parseMap(json.optJSONObject("extraContext")),
-            samplerConfig = sessionConfig?.optJSONObject("samplerConfig")?.let(::parseSamplerConfig),
-            loraConfig = parseLoraConfig(sessionConfig?.optJSONObject("loraConfig")),
+            samplerConfig = json.optJSONObject("samplerConfig")?.let(::parseSamplerConfig),
+            loraConfig = parseLoraConfig(json.optJSONObject("loraConfig")),
+            speculativeDecodingConfig = json.optJSONObject("speculativeDecodingConfig")?.let(::parseSpeculation),
+            chatTemplate = if (json.has("chatTemplate")) json.getString("chatTemplate") else null,
+            enableResponseFormat = json.optBoolean("enableResponseFormat"),
             automaticToolCalling = false,
             channels = parseChannels(json.optJSONArray("channels")),
-            maxOutputToken = sessionConfig
-                ?.optInt("maxOutputTokens", Int.MIN_VALUE)
-                ?.takeUnless { it == Int.MIN_VALUE },
+            maxOutputToken = json.optIntOrNull("maxOutputTokens"),
         )
     }
 
@@ -356,8 +422,23 @@ object LiteRtLmJniBridge {
         return SessionConfig(
             samplerConfig = json.optJSONObject("samplerConfig")?.let(::parseSamplerConfig),
             loraConfig = parseLoraConfig(json.optJSONObject("loraConfig")),
+            speculativeDecodingConfig = json.optJSONObject("speculativeDecodingConfig")?.let(::parseSpeculation),
+            maxOutputTokens = json.optIntOrNull("maxOutputTokens"),
+            applyPromptTemplate = if (json.has("applyPromptTemplateInSession")) {
+                json.getBoolean("applyPromptTemplateInSession")
+            } else null,
         )
     }
+
+    private fun JSONObject.optIntOrNull(key: String): Int? =
+        if (has(key)) getInt(key) else null
+
+    private fun parseSpeculation(json: JSONObject) = SpeculativeDecodingConfig(
+        mode = json.optIntOrNull("mode")?.let { mode ->
+            SpeculativeDecodingMode.entries.first { it.value == mode }
+        },
+        lenience = if (json.has("lenience")) json.getDouble("lenience").toFloat() else null,
+    )
 
     private fun parseLoraConfig(json: JSONObject?): LoraConfig? {
         if (json == null) return null
@@ -496,11 +577,6 @@ object LiteRtLmJniBridge {
         }
     }
 
-    private fun parseMap(jsonString: String?): Map<String, Any> {
-        if (jsonString.isNullOrBlank()) return emptyMap()
-        return parseMap(JSONObject(jsonString))
-    }
-
     private fun parseMap(json: JSONObject?): Map<String, Any> {
         if (json == null) return emptyMap()
         return buildMap {
@@ -548,6 +624,9 @@ object LiteRtLmJniBridge {
                 mapOf("type" to "audio", "blob" to Base64.encodeToString(content.bytes, Base64.NO_WRAP)),
             )
             is Content.AudioFile -> JSONObject(mapOf("type" to "audio", "path" to content.absolutePath))
+            is Content.VideoFrames -> throw UnsupportedOperationException(
+                "Video frames are not supported by the Dart message API.",
+            )
             is Content.ToolResponse -> JSONObject().apply {
                 put("type", "tool_response")
                 put("name", content.name)

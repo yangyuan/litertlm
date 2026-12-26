@@ -24,21 +24,22 @@ Result GuardPointerCall(Function function, int32_t* status,
   if (status == nullptr) {
     return nullptr;
   }
-  *status = litertlm::kNativeCallFailure;
+  // LiteRT-LM 1.x only returns non-negative status codes. Reserve negative
+  // values for C++ exceptions caught by the guard, never for SDK errors.
+  *status = -litertlm::kNativeCallFailure;
   if (function == nullptr) {
     return nullptr;
   }
 
   try {
-    Result result = function(args...);
-    *status = result == nullptr ? litertlm::kNativeCallFailure
-                                : litertlm::kNativeCallSuccess;
+    Result result = nullptr;
+    *status = function(args..., &result);
     return result;
   } catch (const std::bad_alloc&) {
-    *status = litertlm::kNativeCallOutOfMemory;
+    *status = -litertlm::kNativeCallOutOfMemory;
     return nullptr;
   } catch (...) {
-    *status = litertlm::kNativeCallUnexpectedException;
+    *status = -litertlm::kNativeCallUnexpectedException;
     return nullptr;
   }
 }
@@ -47,12 +48,14 @@ Result GuardPointerCall(Function function, int32_t* status,
 
 extern "C" {
 
-typedef LiteRtLmEngine* (*LiteRtLmEngineCreate)(
-    const LiteRtLmEngineSettings* settings);
-typedef LiteRtLmConversation* (*LiteRtLmConversationCreate)(
-    LiteRtLmEngine* engine, LiteRtLmConversationConfig* config);
-typedef LiteRtLmSession* (*LiteRtLmEngineCreateSession)(
-    LiteRtLmEngine* engine, LiteRtLmSessionConfig* config);
+typedef int (*LiteRtLmEngineCreate)(const LiteRtLmEngineSettings* settings,
+                                    LiteRtLmEngine** out_engine);
+typedef int (*LiteRtLmConversationCreate)(LiteRtLmEngine* engine,
+                                         LiteRtLmConversationConfig* config,
+                                         LiteRtLmConversation** out_conversation);
+typedef int (*LiteRtLmEngineCreateSession)(LiteRtLmEngine* engine,
+                                          LiteRtLmSessionConfig* config,
+                                          LiteRtLmSession** out_session);
 
 FFI_PLUGIN_EXPORT LiteRtLmEngine* litertlm_engine_create_guarded(
     LiteRtLmEngineCreate create, const LiteRtLmEngineSettings* settings,

@@ -1,10 +1,9 @@
 *
 !.gitignore
+!README.md
 !pubspec.yaml
 !lib/
 !lib/**/
 !lib/**/*.dart
-!test_driver/
-!test_driver/integration_test.dart
 !integration_test/
 !integration_test/litertlm_test.dart

@@ -3,6 +3,46 @@ import 'dart:convert';
 
 import 'exceptions.dart';
 
+/// Per-message tool selection for constrained decoding.
+final class ToolChoice {
+  /// Let the model decide whether to call tools.
+  const ToolChoice.auto() : _choice = 'auto';
+
+  /// Do not call tools.
+  const ToolChoice.none() : _choice = 'none';
+
+  /// Require at least one tool call.
+  const ToolChoice.required() : _choice = 'required';
+
+  /// Require a call to the named function.
+  ToolChoice.forcedFunction(String name) : _choice = _function(name);
+
+  /// Limit selection to these functions and optionally require a call.
+  ToolChoice.allowedTools(List<String> names, {bool required = false})
+    : _choice = {
+        'type': 'allowed_tools',
+        'allowed_tools': {
+          'mode': required ? 'required' : 'auto',
+          'tools': names.map(_function).toList(growable: false),
+        },
+      } {
+    if (names.isEmpty) throw ArgumentError.value(names, 'names');
+  }
+
+  final Object _choice;
+
+  static Map<String, Object> _function(String name) {
+    if (name.trim().isEmpty) throw ArgumentError.value(name, 'name');
+    return {
+      'type': 'function',
+      'function': {'name': name},
+    };
+  }
+
+  /// The OpenAI tool-choice value understood by LiteRT-LM.
+  Object toJson() => _choice;
+}
+
 /// A tool that can be used by the LiteRT-LM model.
 abstract interface class Tool {
   /// Gets the tool description in function schema format.
@@ -29,6 +69,9 @@ class ToolManager {
   }
 
   final Map<String, Tool> _tools;
+
+  /// Whether the conversation has any tool declarations.
+  bool get hasTools => _tools.isNotEmpty;
 
   /// The tools description for all tools.
   String get toolsJsonDescription => jsonEncode(

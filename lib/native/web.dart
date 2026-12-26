@@ -11,11 +11,9 @@ import '../litertlm/runtime.dart';
 import '../litertlm/session.dart';
 import 'runtime.dart';
 
-const _sdkModuleUrl =
-    'https://cdn.jsdelivr.net/npm/@litert-lm/core@0.17.0/+esm';
+const _sdkBaseUrl = 'https://cdn.jsdelivr.net/npm/@litert-lm/core@0.21.0';
 const _sdkLoadTimeout = Duration(seconds: 30);
 const _samplerTypeTopP = 2;
-const _unavailableInitTimeInSecond = 0.0;
 
 /// Creates the web native runtime.
 LiteRtLmNativeRuntime createRuntime() => _LiteRtLmWebRuntime();
@@ -25,9 +23,6 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
 
   @override
   bool enableBenchmark = false;
-
-  @override
-  bool? enableSpeculativeDecoding;
 
   @override
   bool enableConversationConstrainedDecoding = false;
@@ -45,17 +40,7 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
   int? visualTokenBudget;
 
   @override
-  EngineHandle createEngine(EngineConfig config) {
-    if (config.visionBackend != null) {
-      throw UnsupportedError(
-        'visionBackend is not supported by the LiteRT-LM JS SDK.',
-      );
-    }
-    if (config.audioBackend != null) {
-      throw UnsupportedError(
-        'audioBackend is not supported by the LiteRT-LM JS SDK.',
-      );
-    }
+  Future<EngineHandle> initializeEngine(EngineConfig config) async {
     if (config.cacheDir != null && config.cacheDir!.isNotEmpty) {
       throw UnsupportedError(
         'cacheDir is not supported by the LiteRT-LM JS SDK.',
@@ -71,82 +56,46 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
         'audioLoraRank is not supported by the LiteRT-LM JS SDK.',
       );
     }
-    if (config.maxNumImages != null) {
-      throw UnsupportedError(
-        'maxNumImages is not supported by the LiteRT-LM JS SDK.',
-      );
-    }
     final benchmarkEnabled = enableBenchmark;
-    final speculativeDecodingEnabled = enableSpeculativeDecoding;
-    if (speculativeDecodingEnabled != null) {
-      throw UnsupportedError(
-        'ExperimentalFlags.enableSpeculativeDecoding is not supported by the LiteRT-LM JS SDK.',
-      );
-    }
-
-    final jsEngine = _loadSdk()
-        .timeout(
-          _sdkLoadTimeout,
-          onTimeout: () => throw const LiteRtLmException(
-            'Timed out loading the LiteRT-LM JS SDK.',
+    final budget = visualTokenBudget;
+    final sdk = await _loadSdk().timeout(
+      _sdkLoadTimeout,
+      onTimeout: () => throw const LiteRtLmException(
+        'Timed out loading the LiteRT-LM JS SDK.',
+      ),
+    );
+    final settings = <String, Object?>{
+      'model': config.modelPath,
+      if (!config.enableModelCache) 'modelCache': false,
+      if (config.backend case final backend?)
+        'backend': _backendValue(sdk, backend),
+      if (config.visionBackend case final backend?)
+        'visionBackend': _backendValue(sdk, backend),
+      if (config.audioBackend case final backend?)
+        'audioBackend': _backendValue(sdk, backend),
+      'maxNumTokens': ?config.maxNumTokens,
+      'maxNumImages': ?config.maxNumImages,
+      'maxVisionTokensPerImage': ?budget,
+      'speculativeDecodingConfig': ?config.speculativeDecodingConfig?.toJson(),
+      if (config.backend case CpuBackend(:final threadCount?))
+        'backendConfig': {'number_of_threads': threadCount},
+      'benchmarkEnabled': benchmarkEnabled,
+    };
+    final engine = await _promiseToFuture(
+      sdk
+          .getProperty<JSObject>('Engine'.toJS)
+          .callMethod<JSPromise<JSObject>>(
+            'create'.toJS,
+            _parseJson(jsonEncode(settings)),
           ),
-        )
-        .then((sdk) {
-          final settings = <String, Object?>{
-            'model': config.modelPath,
-            'backend': _backendValue(sdk, config.backend),
-          };
-
-          final mainExecutorSettings = <String, Object?>{};
-          final maxNumTokens = config.maxNumTokens;
-          if (maxNumTokens != null) {
-            mainExecutorSettings['maxNumTokens'] = maxNumTokens;
-          }
-          final threadCount = switch (config.backend) {
-            CpuBackend(:final threadCount) => threadCount,
-            _ => null,
-          };
-          if (threadCount != null) {
-            mainExecutorSettings['backendConfig'] = {
-              'kv_increment_size': 16,
-              'prefill_chunk_size': -1,
-              'number_of_threads': threadCount,
-            };
-          }
-          if (benchmarkEnabled) {
-            settings['benchmarkEnabled'] = true;
-          }
-          if (mainExecutorSettings.isNotEmpty) {
-            settings['mainExecutorSettings'] = mainExecutorSettings;
-          }
-
-          final engineConstructor = sdk.getProperty<JSObject>('Engine'.toJS);
-          return _promiseToFuture<JSObject>(
-            engineConstructor.callMethod<JSPromise<JSObject>>(
-              'create'.toJS,
-              _parseJson(jsonEncode(settings)),
-            ),
-          );
-        });
-    return _WebEngineHandle(jsEngine);
-  }
-
-  @override
-  CapabilitiesHandle createCapabilities(String modelPath) {
-    throw UnsupportedError(
-      'Capabilities is not supported by the LiteRT-LM JS SDK.',
     );
+    return _WebEngineHandle(engine, budget);
   }
 
   @override
-  bool hasSpeculativeDecodingSupport(CapabilitiesHandle capabilities) {
-    throw UnsupportedError(
-      'Capabilities is not supported by the LiteRT-LM JS SDK.',
-    );
+  Map<String, Object?> loadModelInfo(String modelPath) {
+    throw UnsupportedError('The web SDK cannot inspect local model files.');
   }
-
-  @override
-  void deleteCapabilities(CapabilitiesHandle capabilities) {}
 
   @override
   Future<BenchmarkInfo> benchmark(
@@ -157,11 +106,6 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
     throw UnsupportedError(
       'benchmark is not supported by the LiteRT-LM JS SDK.',
     );
-  }
-
-  @override
-  Future<void> initializeEngine(EngineHandle engine) async {
-    await (engine as _WebEngineHandle).engine;
   }
 
   @override
@@ -178,7 +122,7 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
         enableConversationConstrainedDecoding;
     final filterChannelContentFromKvCache =
         this.filterChannelContentFromKvCache;
-    final jsEngine = await (engine as _WebEngineHandle).engine;
+    final webEngine = engine as _WebEngineHandle;
     final jsConfig = _conversationConfigToJs(
       config,
       enableConversationConstrainedDecoding:
@@ -186,12 +130,12 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
       filterChannelContentFromKvCache: filterChannelContentFromKvCache,
     );
     final conversation = await _promiseToFuture<JSObject>(
-      jsEngine.callMethod<JSPromise<JSObject>>(
+      webEngine.engine.callMethod<JSPromise<JSObject>>(
         'createConversation'.toJS,
         jsConfig,
       ),
     );
-    return _WebConversationHandle(conversation);
+    return _WebConversationHandle(conversation, webEngine.visualTokenBudget);
   }
 
   @override
@@ -199,7 +143,7 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
     EngineHandle engine,
     SessionConfig config,
   ) async {
-    final jsEngine = await (engine as _WebEngineHandle).engine;
+    final jsEngine = (engine as _WebEngineHandle).engine;
     final session = await _promiseToFuture<JSObject>(
       jsEngine.callMethod<JSPromise<JSObject>>(
         'createSession'.toJS,
@@ -210,33 +154,64 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
   }
 
   @override
-  Future<Message> sendMessage(
+  Future<ConversationHandle> cloneConversation(
     ConversationHandle conversation,
-    String messageJson, {
-    String? extraContextJson,
-    int? maxOutputTokens,
-  }) async {
-    if (maxOutputTokens != null) {
+  ) async {
+    final handle = conversation as _WebConversationHandle;
+    return _WebConversationHandle(
+      await _promiseToFuture(
+        handle.conversation.callMethod<JSPromise<JSObject>>('clone'.toJS),
+      ),
+      handle.visualTokenBudget,
+    );
+  }
+
+  @override
+  Future<SessionHandle> cloneSession(SessionHandle session) async {
+    final handle = session as _WebSessionHandle;
+    return _WebSessionHandle(
+      await _promiseToFuture(
+        handle.session.callMethod<JSPromise<JSObject>>('clone'.toJS),
+      ),
+    );
+  }
+
+  void _checkSendOptions(_WebConversationHandle handle, SendOptions options) {
+    if (options.maxOutputTokens != null) {
       throw UnsupportedError(
         'Per-send maxOutputTokens is not supported by the LiteRT-LM JS SDK.',
       );
     }
-    if (visualTokenBudget != null) {
+    if (options.toolChoice != null || options.responseFormat != null) {
       throw UnsupportedError(
-        'ExperimentalFlags.visualTokenBudget is not supported by the LiteRT-LM JS SDK.',
+        'The web SDK does not support per-send constraints.',
       );
     }
-    if (extraContextJson != null) {
+    if (visualTokenBudget != handle.visualTokenBudget) {
+      throw UnsupportedError(
+        'The web SDK fixes the visual token budget at engine initialization.',
+      );
+    }
+    if (options.extraContext != null) {
       throw UnsupportedError(
         'Per-message extraContext is not supported by the LiteRT-LM JS SDK. '
         'Use ConversationConfig.extraContext on web.',
       );
     }
+  }
+
+  @override
+  Future<Message> sendMessage(
+    ConversationHandle conversation,
+    String messageJson,
+    SendOptions options,
+  ) async {
     final jsConversation = conversation as _WebConversationHandle;
+    _checkSendOptions(jsConversation, options);
     final response = await _promiseToFuture<JSObject>(
       jsConversation.conversation.callMethod<JSPromise<JSObject>>(
         'sendMessage'.toJS,
-        _parseJson(messageJson),
+        _messageToJs(messageJson),
       ),
     );
     return Message.fromJsonString(_stringifyJson(response));
@@ -245,58 +220,26 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
   @override
   Future<void> sendMessageWithCallback(
     ConversationHandle conversation,
-    String messageJson, {
-    String? extraContextJson,
-    int? maxOutputTokens,
-    required void Function(Message message) onMessage,
-    required void Function() onDone,
-    required void Function(Object error, StackTrace stackTrace) onError,
-  }) async {
-    JSObject? streamReader;
+    String messageJson,
+    SendOptions options,
+    void Function(Message message) onMessage,
+  ) async {
+    final handle = conversation as _WebConversationHandle;
+    _checkSendOptions(handle, options);
+    final reader = _messageStreamReader(
+      handle.conversation,
+      _messageToJs(messageJson),
+    );
     try {
-      if (maxOutputTokens != null) {
-        throw UnsupportedError(
-          'Per-send maxOutputTokens is not supported by the LiteRT-LM JS SDK.',
-        );
-      }
-      if (visualTokenBudget != null) {
-        throw UnsupportedError(
-          'ExperimentalFlags.visualTokenBudget is not supported by the LiteRT-LM JS SDK.',
-        );
-      }
-      if (extraContextJson != null) {
-        throw UnsupportedError(
-          'Per-message extraContext is not supported by the LiteRT-LM JS SDK. '
-          'Use ConversationConfig.extraContext on web.',
-        );
-      }
-      final jsConversation = conversation as _WebConversationHandle;
-      streamReader = _messageStreamReader(
-        jsConversation.conversation,
-        _parseJson(messageJson),
-      );
-      jsConversation.streamReader = streamReader;
-      await _pumpMessageStream(streamReader, onMessage);
-      onDone();
-    } catch (error, stackTrace) {
-      onError(error, stackTrace);
-      rethrow;
+      await _pumpMessageStream(reader, onMessage);
     } finally {
-      if (conversation is _WebConversationHandle &&
-          identical(conversation.streamReader, streamReader)) {
-        conversation.streamReader = null;
-      }
+      reader.callMethod<JSAny?>('releaseLock'.toJS);
     }
   }
 
   @override
   void cancelConversation(ConversationHandle conversation) {
     final handle = conversation as _WebConversationHandle;
-    final reader = handle.streamReader;
-    if (reader != null) {
-      _ignoreJsPromise(reader.callMethod<JSPromise<JSAny?>>('cancel'.toJS));
-      handle.streamReader = null;
-    }
     handle.conversation.callMethod<JSAny?>('cancel'.toJS);
   }
 
@@ -333,14 +276,13 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
   }
 
   @override
-  Stream<String> generateSessionContentStream(
+  Future<void> generateSessionContentStream(
     SessionHandle session,
     List<InputData> inputData,
-  ) {
-    return Stream.error(
-      UnsupportedError(
-        'Session.generateContentStream is not supported by the LiteRT-LM JS SDK.',
-      ),
+    void Function(String text) onText,
+  ) async {
+    throw UnsupportedError(
+      'Session.generateContentStream is not supported by the LiteRT-LM JS SDK.',
     );
   }
 
@@ -370,7 +312,13 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
       ),
     );
     return BenchmarkInfo(
-      initTimeInSecond: _unavailableInitTimeInSecond,
+      initTimeInSecond: info
+          .getProperty<JSNumber>('initTimeInSecond'.toJS)
+          .toDartDouble,
+      initToFirstTokenTimeInSecond: info
+          .getProperty<JSNumber>('initToFirstTokenTimeInSecond'.toJS)
+          .toDartDouble,
+      maxNumTokens: info.getProperty<JSNumber>('maxNumTokens'.toJS).toDartInt,
       timeToFirstTokenInSecond: info
           .getProperty<JSNumber>('timeToFirstTokenInSecond'.toJS)
           .toDartDouble,
@@ -394,42 +342,41 @@ class _LiteRtLmWebRuntime implements LiteRtLmNativeRuntime {
     ConversationHandle conversation,
     String messageJson,
   ) async {
-    throw UnsupportedError(
-      'renderMessageIntoString is not supported by the LiteRT-LM JS SDK.',
+    final handle = conversation as _WebConversationHandle;
+    final result = await _promiseToFuture(
+      handle.conversation.callMethod<JSPromise<JSString>>(
+        'renderMessageIntoString'.toJS,
+        _messageToJs(messageJson),
+      ),
     );
+    return result.toDart;
   }
 
   @override
   Future<String> renderPreface(ConversationHandle conversation) async {
-    throw UnsupportedError(
-      'renderPreface is not supported by the LiteRT-LM JS SDK.',
-    );
-  }
-
-  @override
-  void deleteConversation(ConversationHandle conversation) {
     final handle = conversation as _WebConversationHandle;
-    _ignoreJsPromise(
-      handle.conversation.callMethod<JSPromise<JSAny?>>('delete'.toJS),
+    final result = await _promiseToFuture(
+      handle.conversation.callMethod<JSPromise<JSString>>(
+        'renderPrefaceIntoString'.toJS,
+      ),
     );
+    return result.toDart;
   }
 
   @override
-  void deleteSession(SessionHandle session) {
-    final handle = session as _WebSessionHandle;
-    _ignoreJsPromise(
-      handle.session.callMethod<JSPromise<JSAny?>>('delete'.toJS),
-    );
-  }
+  Future<void> deleteConversation(ConversationHandle conversation) =>
+      _close((conversation as _WebConversationHandle).conversation);
 
   @override
-  void deleteEngine(EngineHandle engine) {
-    final handle = engine as _WebEngineHandle;
-    unawaited(
-      handle.engine.then((jsEngine) {
-        _ignoreJsPromise(jsEngine.callMethod<JSPromise<JSAny?>>('delete'.toJS));
-      }),
-    );
+  Future<void> deleteSession(SessionHandle session) =>
+      _close((session as _WebSessionHandle).session);
+
+  @override
+  Future<void> deleteEngine(EngineHandle engine) =>
+      _close((engine as _WebEngineHandle).engine);
+
+  Future<void> _close(JSObject object) async {
+    await _promiseToFuture(object.callMethod<JSPromise<JSAny?>>('close'.toJS));
   }
 
   @override
@@ -466,17 +413,24 @@ return Promise.race([
 '''
           .toJS,
     );
-    return _promiseToFuture<JSObject>(
-      importer.callAsFunction(null, _sdkModuleUrl.toJS) as JSPromise<JSObject>,
+    final sdk = await _promiseToFuture<JSObject>(
+      importer.callAsFunction(null, '$_sdkBaseUrl/+esm'.toJS)
+          as JSPromise<JSObject>,
     );
+    await _promiseToFuture(
+      sdk.callMethod<JSPromise<JSObject>>(
+        'getOrLoadGlobalLiteRtLm'.toJS,
+        '$_sdkBaseUrl/wasm'.toJS,
+      ),
+    );
+    return sdk;
   }
 
   int _backendValue(JSObject sdk, Backend backend) {
     final backends = sdk.getProperty<JSObject>('Backend'.toJS);
     return switch (backend) {
       CpuBackend() => backends.getProperty<JSNumber>('CPU'.toJS).toDartInt,
-      GpuBackend() =>
-        backends.getProperty<JSNumber>('GPU_ARTISAN'.toJS).toDartInt,
+      GpuBackend() => backends.getProperty<JSNumber>('GPU'.toJS).toDartInt,
       NpuBackend() => throw UnsupportedError(
         'NPU backend is not supported by the LiteRT-LM JS SDK.',
       ),
@@ -488,16 +442,30 @@ return Promise.race([
     return json.callMethod<JSObject>('parse'.toJS, value.toJS);
   }
 
+  JSObject _messageToJs(String messageJson) {
+    final message = jsonDecode(messageJson) as Map<String, Object?>;
+    if (message['content'] case final List<Object?> parts) {
+      for (final part in parts.whereType<Map<String, Object?>>()) {
+        if (part['type'] != 'image' && part['type'] != 'audio') continue;
+        if (part.containsKey('path')) {
+          throw UnsupportedError(
+            'Use image or audio bytes on web, not file paths.',
+          );
+        }
+        part['data'] = part.remove('blob');
+      }
+    }
+    return _parseJson(jsonEncode(message));
+  }
+
   JSObject _conversationConfigToJs(
     ConversationConfig config, {
     required bool enableConversationConstrainedDecoding,
     required bool? filterChannelContentFromKvCache,
   }) {
-    final dartSessionConfig = config.sessionConfig;
-    final loraConfig = dartSessionConfig?.loraConfig;
-    if (loraConfig?.loraPath != null || loraConfig?.audioLoraPath != null) {
+    if (config.chatTemplate != null || config.enableResponseFormat) {
       throw UnsupportedError(
-        'LoRA config is not supported by the LiteRT-LM JS SDK.',
+        'The web SDK does not support chat template or response format overrides.',
       );
     }
     if (config.channels != null) {
@@ -507,7 +475,8 @@ return Promise.race([
     }
 
     final jsConfig = <String, Object?>{
-      'sessionConfig': _sessionConfigToJson(dartSessionConfig),
+      'sessionConfig': _sessionConfigToJson(config),
+      'automaticToolCalling': false,
     };
     final preface = <String, Object?>{};
     final messages = <Object?>[
@@ -543,15 +512,15 @@ return Promise.race([
     return _parseJson(jsonEncode(_sessionConfigToJson(config)));
   }
 
-  Map<String, Object?> _sessionConfigToJson(SessionConfig? config) {
-    final loraConfig = config?.loraConfig;
+  Map<String, Object?> _sessionConfigToJson(GenerationConfig config) {
+    final loraConfig = config.loraConfig;
     if (loraConfig?.loraPath != null || loraConfig?.audioLoraPath != null) {
       throw UnsupportedError(
         'LoRA config is not supported by the LiteRT-LM JS SDK.',
       );
     }
 
-    final samplerConfig = config?.samplerConfig;
+    final samplerConfig = config.samplerConfig;
     return {
       if (samplerConfig != null)
         'samplerParams': {
@@ -561,8 +530,10 @@ return Promise.race([
           'temperature': samplerConfig.temperature,
           'seed': samplerConfig.seed,
         },
-      'maxOutputTokens': ?config?.maxOutputTokens,
-      'applyPromptTemplateInSession': ?config?.applyPromptTemplateInSession,
+      'maxOutputTokens': ?config.maxOutputTokens,
+      'speculativeDecodingConfig': ?config.speculativeDecodingConfig?.toJson(),
+      if (config is SessionConfig)
+        'applyPromptTemplateInSession': ?config.applyPromptTemplateInSession,
     };
   }
 
@@ -589,7 +560,7 @@ return Promise.race([
           .toDart;
       return texts.isEmpty ? '' : texts.first.toDart;
     } finally {
-      responses.callMethod<JSAny?>('delete'.toJS);
+      responses.callMethod<JSAny?>('close'.toJS);
     }
   }
 
@@ -598,21 +569,39 @@ return Promise.race([
     return json.callMethod<JSString>('stringify'.toJS, value).toDart;
   }
 
-  Future<T> _promiseToFuture<T extends JSAny?>(JSPromise<T> promise) async {
-    try {
-      return await promise.toDart;
-    } catch (error) {
-      throw LiteRtLmException(error.toString());
+  Future<T> _promiseToFuture<T extends JSAny?>(JSPromise<T> promise) {
+    // Read the JS error before Dart/Wasm converts the rejection to an exception.
+    final result = Completer<T>();
+    void success(JSAny? value) => result.complete(value as T);
+    void failure(JSAny? error) {
+      String? message;
+      LiteRtLmStatusCode? status;
+      if (error != null && error.typeofEquals('object')) {
+        final object = error as JSObject;
+        final code = object.getProperty<JSAny?>('code'.toJS);
+        if (code != null && code.typeofEquals('string')) {
+          status = LiteRtLmStatusCode.fromValue((code as JSString).toDart);
+        }
+        final text = object.getProperty<JSAny?>('message'.toJS);
+        if (text != null && text.typeofEquals('string')) {
+          message = (text as JSString).toDart;
+        }
+      }
+      result.completeError(
+        LiteRtLmNativeException(
+          message ?? error.toString(),
+          statusCode: status,
+        ),
+      );
     }
-  }
 
-  void _ignoreJsPromise(JSPromise<JSAny?> promise) {
-    unawaited(_promiseToFuture<JSAny?>(promise).catchError((_) => null));
+    promise.callMethod<JSAny?>('then'.toJS, success.toJS, failure.toJS);
+    return result.future;
   }
 
   JSObject _messageStreamReader(JSObject conversation, JSObject message) {
     final stream = conversation.callMethod<JSObject>(
-      'sendMessageStreaming'.toJS,
+      'sendMessageStream'.toJS,
       message,
     );
     return stream.callMethod<JSObject>('getReader'.toJS);
@@ -641,16 +630,17 @@ return Promise.race([
 }
 
 class _WebEngineHandle implements EngineHandle {
-  _WebEngineHandle(this.engine);
+  _WebEngineHandle(this.engine, this.visualTokenBudget);
 
-  final Future<JSObject> engine;
+  final JSObject engine;
+  final int? visualTokenBudget;
 }
 
 class _WebConversationHandle implements ConversationHandle {
-  _WebConversationHandle(this.conversation);
+  _WebConversationHandle(this.conversation, this.visualTokenBudget);
 
   final JSObject conversation;
-  JSObject? streamReader;
+  final int? visualTokenBudget;
 }
 
 class _WebSessionHandle implements SessionHandle {

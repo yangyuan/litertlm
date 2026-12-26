@@ -43,6 +43,12 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
   );
   late final _nativeExceptionGetOperation = _nativeExceptionClass
       .instanceMethodId('getOperation', '()I');
+  late final _cancellationClass = JClass.forName(
+    'java/util/concurrent/CancellationException',
+  );
+  late final _throwableMessage = JClass.forName(
+    'java/lang/Throwable',
+  ).instanceMethodId('getMessage', '()Ljava/lang/String;');
 
   @override
   bool enableConversationToolCallStreaming = false;
@@ -52,19 +58,11 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
 
   late final _createEngine = _class.staticMethodId(
     'createEngine',
-    '(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IILjava/lang/String;)Lcom/google/ai/edge/litertlm/Engine;',
+    '(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IILjava/lang/String;Ljava/lang/String;)Lcom/google/ai/edge/litertlm/Engine;',
   );
-  late final _createCapabilities = _class.staticMethodId(
-    'createCapabilities',
-    '(Ljava/lang/String;)Lcom/google/ai/edge/litertlm/Capabilities;',
-  );
-  late final _hasSpeculativeDecodingSupport = _class.staticMethodId(
-    'hasSpeculativeDecodingSupport',
-    '(Lcom/google/ai/edge/litertlm/Capabilities;)Z',
-  );
-  late final _deleteCapabilities = _class.staticMethodId(
-    'deleteCapabilities',
-    '(Lcom/google/ai/edge/litertlm/Capabilities;)V',
+  late final _loadModelInfo = _class.staticMethodId(
+    'loadModelInfo',
+    '(Ljava/lang/String;)Ljava/lang/String;',
   );
   late final _benchmark = _class.staticMethodId(
     'benchmark',
@@ -86,13 +84,21 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
     'createSession',
     '(Lcom/google/ai/edge/litertlm/Engine;Ljava/lang/String;)Lcom/google/ai/edge/litertlm/Session;',
   );
+  late final _cloneConversation = _class.staticMethodId(
+    'cloneConversation',
+    '(Lcom/google/ai/edge/litertlm/Conversation;)Lcom/google/ai/edge/litertlm/Conversation;',
+  );
+  late final _cloneSession = _class.staticMethodId(
+    'cloneSession',
+    '(Lcom/google/ai/edge/litertlm/Session;)Lcom/google/ai/edge/litertlm/Session;',
+  );
   late final _sendMessage = _class.staticMethodId(
     'sendMessage',
-    '(Lcom/google/ai/edge/litertlm/Conversation;Ljava/lang/String;Ljava/lang/String;I)Ljava/lang/String;',
+    '(Lcom/google/ai/edge/litertlm/Conversation;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;',
   );
   late final _sendMessageStream = _class.staticMethodId(
     'sendMessageStream',
-    '(Lcom/google/ai/edge/litertlm/Conversation;Ljava/lang/String;Ljava/lang/String;ILcom/google/ai/edge/litertlm/MessageCallback;)V',
+    '(Lcom/google/ai/edge/litertlm/Conversation;Ljava/lang/String;Ljava/lang/String;Lcom/google/ai/edge/litertlm/MessageCallback;)V',
   );
   late final _runSessionPrefill = _class.staticMethodId(
     'runSessionPrefill',
@@ -168,14 +174,6 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
     'intValue',
     '()I',
   );
-  late final _getEnableSpeculativeDecoding = _class.staticMethodId(
-    'getEnableSpeculativeDecoding',
-    '()Ljava/lang/Integer;',
-  );
-  late final _setEnableSpeculativeDecoding = _class.staticMethodId(
-    'setEnableSpeculativeDecoding',
-    '(Ljava/lang/Integer;)V',
-  );
   late final _getEnableConversationConstrainedDecoding = _class.staticMethodId(
     'getEnableConversationConstrainedDecoding',
     '()I',
@@ -209,39 +207,6 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
   @override
   set enableBenchmark(bool value) {
     _setEnableBenchmark.call(_class, jvoid.type, [JValueInt(value ? 1 : 0)]);
-  }
-
-  @override
-  bool? get enableSpeculativeDecoding {
-    final value = _getEnableSpeculativeDecoding.callNullable(
-      _class,
-      JObject.type,
-      [],
-    );
-    if (value == null) {
-      return null;
-    }
-    try {
-      return _integerIntValue.call(value, jint.type, []) != 0;
-    } finally {
-      value.release();
-    }
-  }
-
-  @override
-  set enableSpeculativeDecoding(bool? value) {
-    if (value == null) {
-      _setEnableSpeculativeDecoding.call(_class, jvoid.type, [null]);
-      return;
-    }
-    final integer = _integerValueOf.call(_integerClass, JObject.type, [
-      JValueInt(value ? 1 : 0),
-    ]);
-    try {
-      _setEnableSpeculativeDecoding.call(_class, jvoid.type, [integer]);
-    } finally {
-      integer.release();
-    }
   }
 
   @override
@@ -324,7 +289,10 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
   }
 
   @override
-  EngineHandle createEngine(EngineConfig config) {
+  Future<EngineHandle> initializeEngine(EngineConfig config) async {
+    if (config.enableModelCache) {
+      throw UnsupportedError('enableModelCache is supported only on web.');
+    }
     if (config.loraRank != null) {
       throw UnsupportedError(
         'loraRank is not supported by the LiteRT-LM Android SDK.',
@@ -336,7 +304,9 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
       );
     }
     final modelPath = config.modelPath.toJString();
-    final backend = _encodeBackendJson(config.backend).toJString();
+    final backend =
+        (config.backend == null ? '' : _encodeBackendJson(config.backend!))
+            .toJString();
     final visionBackend =
         (config.visionBackend == null
                 ? ''
@@ -348,9 +318,12 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
                 : _encodeBackendJson(config.audioBackend!))
             .toJString();
     final cacheDir = (config.cacheDir ?? '').toJString();
+    final spec = config.speculativeDecodingConfig;
+    final specJson = (spec == null ? '' : jsonEncode(spec.toJson()))
+        .toJString();
     try {
-      return _JniEngineHandle(
-        _createEngine.call(_class, JObject.type, [
+      return _call<EngineHandle>(() {
+        final engine = _createEngine.call(_class, JObject.type, [
           modelPath,
           backend,
           visionBackend,
@@ -358,9 +331,18 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
           JValueInt(config.maxNumTokens ?? _unsetInt),
           JValueInt(config.maxNumImages ?? _unsetInt),
           cacheDir,
-        ]),
-      );
+          specJson,
+        ]);
+        try {
+          _initializeEngine.call(_class, jvoid.type, [engine]);
+          return _JniEngineHandle(engine);
+        } on JThrowable {
+          engine.release();
+          rethrow;
+        }
+      });
     } finally {
+      specJson.release();
       modelPath.release();
       backend.release();
       visionBackend.release();
@@ -370,32 +352,18 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
   }
 
   @override
-  CapabilitiesHandle createCapabilities(String modelPath) {
+  Map<String, Object?> loadModelInfo(String modelPath) {
     final modelPathString = modelPath.toJString();
     try {
-      return _JniCapabilitiesHandle(
-        _createCapabilities.call(_class, JObject.type, [modelPathString]),
+      final json = _call(
+        () => _loadModelInfo
+            .call(_class, JString.type, [modelPathString])
+            .toDartString(releaseOriginal: true),
       );
+      return jsonDecode(json) as Map<String, Object?>;
     } finally {
       modelPathString.release();
     }
-  }
-
-  @override
-  bool hasSpeculativeDecodingSupport(CapabilitiesHandle capabilities) {
-    final jniCapabilities = capabilities as _JniCapabilitiesHandle;
-    return _hasSpeculativeDecodingSupport.call(_class, jboolean.type, [
-      jniCapabilities.capabilities,
-    ]);
-  }
-
-  @override
-  void deleteCapabilities(CapabilitiesHandle capabilities) {
-    final jniCapabilities = capabilities as _JniCapabilitiesHandle;
-    _deleteCapabilities.call(_class, jvoid.type, [
-      jniCapabilities.capabilities,
-    ]);
-    jniCapabilities.capabilities.release();
   }
 
   @override
@@ -405,11 +373,10 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
     required int decodeTokens,
   }) async {
     final modelPath = config.modelPath.toJString();
-    final backend = _encodeBackendJson(config.backend).toJString();
+    final backend = _encodeBackendJson(config.backend!).toJString();
     final cacheDir = (config.cacheDir ?? '').toJString();
     try {
-      final benchmarkInfoJson = _translateNativeException(
-        LiteRtLmOperation.engineInitialization,
+      final benchmarkInfoJson = _call(
         () => _benchmark
             .call(_class, JString.type, [
               modelPath,
@@ -429,15 +396,6 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
   }
 
   @override
-  Future<void> initializeEngine(EngineHandle engine) async {
-    final jniEngine = engine as _JniEngineHandle;
-    _translateNativeException(
-      LiteRtLmOperation.engineInitialization,
-      () => _initializeEngine.call(_class, jvoid.type, [jniEngine.engine]),
-    );
-  }
-
-  @override
   Future<ConversationHandle> createConversation(
     EngineHandle engine,
     ConversationConfig config,
@@ -447,18 +405,11 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
         'ExperimentalFlags.enableConversationToolCallStreaming is not supported by the LiteRT-LM Android SDK.',
       );
     }
-    final sessionConfig = config.sessionConfig;
-    if (sessionConfig?.applyPromptTemplateInSession != null) {
-      throw UnsupportedError(
-        'SessionConfig.applyPromptTemplateInSession is not supported by the LiteRT-LM Android SDK.',
-      );
-    }
     final jniEngine = engine as _JniEngineHandle;
     final configJson = jsonEncode(config.toJson()).toJString();
     try {
       return _JniConversationHandle(
-        _translateNativeException(
-          LiteRtLmOperation.conversationCreation,
+        _call(
           () => _createConversation.call(_class, JObject.type, [
             jniEngine.engine,
             configJson,
@@ -475,22 +426,11 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
     EngineHandle engine,
     SessionConfig config,
   ) async {
-    if (config.maxOutputTokens != null) {
-      throw UnsupportedError(
-        'SessionConfig.maxOutputTokens is not supported by the LiteRT-LM Android SDK.',
-      );
-    }
-    if (config.applyPromptTemplateInSession != null) {
-      throw UnsupportedError(
-        'SessionConfig.applyPromptTemplateInSession is not supported by the LiteRT-LM Android SDK.',
-      );
-    }
     final jniEngine = engine as _JniEngineHandle;
     final configJson = jsonEncode(config.toJson()).toJString();
     try {
       return _JniSessionHandle(
-        _translateNativeException(
-          LiteRtLmOperation.sessionCreation,
+        _call(
           () => _createSession.call(_class, JObject.type, [
             jniEngine.engine,
             configJson,
@@ -503,123 +443,119 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
   }
 
   @override
+  Future<ConversationHandle> cloneConversation(
+    ConversationHandle conversation,
+  ) async {
+    final handle = (conversation as _JniConversationHandle).conversation;
+    return _JniConversationHandle(
+      _call(() => _cloneConversation.call(_class, JObject.type, [handle])),
+    );
+  }
+
+  @override
+  Future<SessionHandle> cloneSession(SessionHandle session) async {
+    final handle = (session as _JniSessionHandle).session;
+    return _JniSessionHandle(
+      _call(() => _cloneSession.call(_class, JObject.type, [handle])),
+    );
+  }
+
+  @override
   Future<Message> sendMessage(
     ConversationHandle conversation,
-    String messageJson, {
-    String? extraContextJson,
-    int? maxOutputTokens,
-  }) async {
+    String messageJson,
+    SendOptions options,
+  ) async {
     final jniConversation = conversation as _JniConversationHandle;
     final message = messageJson.toJString();
-    final extraContext = (extraContextJson ?? '').toJString();
+    final optionsJson = options.toJsonString().toJString();
     try {
-      final response = _sendMessage
-          .call(_class, JString.type, [
-            jniConversation.conversation,
-            message,
-            extraContext,
-            JValueInt(maxOutputTokens ?? _unsetInt),
-          ])
-          .toDartString(releaseOriginal: true);
+      final response = _call(
+        () => _sendMessage
+            .call(_class, JString.type, [
+              jniConversation.conversation,
+              message,
+              optionsJson,
+            ])
+            .toDartString(releaseOriginal: true),
+      );
       return Message.fromJsonString(response);
     } finally {
       message.release();
-      extraContext.release();
+      optionsJson.release();
     }
   }
 
   @override
   Future<void> sendMessageWithCallback(
     ConversationHandle conversation,
-    String messageJson, {
-    String? extraContextJson,
-    int? maxOutputTokens,
-    required void Function(Message message) onMessage,
-    required void Function() onDone,
-    required void Function(Object error, StackTrace stackTrace) onError,
-  }) {
+    String messageJson,
+    SendOptions options,
+    void Function(Message message) onMessage,
+  ) async {
     final jniConversation = conversation as _JniConversationHandle;
     final done = Completer<void>();
-    JObject? streamCallback;
+    Object? callbackError;
+    StackTrace? callbackStack;
 
-    void releaseCallback() {
-      streamCallback?.release();
-      streamCallback = null;
-    }
-
-    void completeDone() {
-      releaseCallback();
+    void finish([JObject? throwable]) {
       if (done.isCompleted) return;
-      try {
-        onDone();
+      if (callbackError != null) {
+        done.completeError(callbackError!, callbackStack);
+      } else if (throwable != null) {
+        done.completeError(_nativeError(throwable), StackTrace.current);
+      } else {
         done.complete();
-      } catch (error, stackTrace) {
-        done.completeError(error, stackTrace);
       }
     }
 
-    void completeError(Object error, StackTrace stackTrace) {
-      releaseCallback();
-      if (done.isCompleted) return;
-      try {
-        onError(error, stackTrace);
-      } catch (callbackError, callbackStackTrace) {
-        done.completeError(callbackError, callbackStackTrace);
-        return;
-      }
-      done.completeError(error, stackTrace);
-    }
-
-    streamCallback = _MessageCallback.implement(
+    final streamCallback = _MessageCallback.implement(
       _MessageCallbackImplementation(
         onMessage: (message) {
+          if (callbackError != null || done.isCompleted) return;
           try {
-            final messageJson = _messageToJson
-                .call(_class, JString.type, [message])
-                .toDartString(releaseOriginal: true);
-            onMessage(Message.fromJsonString(messageJson));
+            final json = _call(
+              () => _messageToJson
+                  .call(_class, JString.type, [message])
+                  .toDartString(releaseOriginal: true),
+            );
+            onMessage(Message.fromJsonString(json));
           } catch (error, stackTrace) {
-            _cancelConversation.call(_class, jvoid.type, [
-              jniConversation.conversation,
-            ]);
-            completeError(error, stackTrace);
+            callbackError = error;
+            callbackStack = stackTrace;
           }
         },
-        onDone: completeDone,
-        onError: (throwable) {
-          completeError(
-            LiteRtLmException(throwable.toString()),
-            StackTrace.current,
-          );
-        },
+        onDone: finish,
+        onError: finish,
       ),
     );
     final message = messageJson.toJString();
-    final extraContext = (extraContextJson ?? '').toJString();
+    final optionsJson = options.toJsonString().toJString();
     try {
-      _sendMessageStream.call(_class, jvoid.type, [
-        jniConversation.conversation,
-        message,
-        extraContext,
-        JValueInt(maxOutputTokens ?? _unsetInt),
-        streamCallback,
-      ]);
-    } catch (error, stackTrace) {
-      completeError(error, stackTrace);
+      _call(
+        () => _sendMessageStream.call(_class, jvoid.type, [
+          jniConversation.conversation,
+          message,
+          optionsJson,
+          streamCallback,
+        ]),
+      );
+      await done.future;
     } finally {
+      streamCallback.release();
       message.release();
-      extraContext.release();
+      optionsJson.release();
     }
-
-    return done.future;
   }
 
   @override
   void cancelConversation(ConversationHandle conversation) {
     final jniConversation = conversation as _JniConversationHandle;
-    _cancelConversation.call(_class, jvoid.type, [
-      jniConversation.conversation,
-    ]);
+    _call(
+      () => _cancelConversation.call(_class, jvoid.type, [
+        jniConversation.conversation,
+      ]),
+    );
   }
 
   @override
@@ -630,10 +566,12 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
     final jniSession = session as _JniSessionHandle;
     final inputDataJson = _encodeInputDataListJson(inputData).toJString();
     try {
-      _runSessionPrefill.call(_class, jvoid.type, [
-        jniSession.session,
-        inputDataJson,
-      ]);
+      _call(
+        () => _runSessionPrefill.call(_class, jvoid.type, [
+          jniSession.session,
+          inputDataJson,
+        ]),
+      );
     } finally {
       inputDataJson.release();
     }
@@ -642,9 +580,11 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
   @override
   Future<String> runSessionDecode(SessionHandle session) async {
     final jniSession = session as _JniSessionHandle;
-    return _runSessionDecode
-        .call(_class, JString.type, [jniSession.session])
-        .toDartString(releaseOriginal: true);
+    return _call(
+      () => _runSessionDecode
+          .call(_class, JString.type, [jniSession.session])
+          .toDartString(releaseOriginal: true),
+    );
   }
 
   @override
@@ -655,81 +595,61 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
     final jniSession = session as _JniSessionHandle;
     final inputDataJson = _encodeInputDataListJson(inputData).toJString();
     try {
-      return _generateSessionContent
-          .call(_class, JString.type, [jniSession.session, inputDataJson])
-          .toDartString(releaseOriginal: true);
+      return _call<String>(
+        () => _generateSessionContent
+            .call(_class, JString.type, [jniSession.session, inputDataJson])
+            .toDartString(releaseOriginal: true),
+      );
     } finally {
       inputDataJson.release();
     }
   }
 
   @override
-  Stream<String> generateSessionContentStream(
+  Future<void> generateSessionContentStream(
     SessionHandle session,
     List<InputData> inputData,
-  ) {
+    void Function(String text) onText,
+  ) async {
     final jniSession = session as _JniSessionHandle;
-    JObject? streamCallback;
-    late StreamController<String> controller;
-
-    controller = StreamController<String>(
-      onListen: () {
-        streamCallback = _ResponseCallback.implement(
-          _ResponseCallbackImplementation(
-            onNext: controller.add,
-            onDone: () {
-              unawaited(controller.close());
-              streamCallback?.release();
-              streamCallback = null;
-            },
-            onError: (throwable) {
-              controller.addError(LiteRtLmException(throwable.toString()));
-              unawaited(controller.close());
-              streamCallback?.release();
-              streamCallback = null;
-            },
-          ),
-        );
-        final inputDataJson = _encodeInputDataListJson(inputData).toJString();
-        try {
-          _generateSessionContentStream.call(_class, jvoid.type, [
-            jniSession.session,
-            inputDataJson,
-            streamCallback,
-          ]);
-        } catch (error) {
-          streamCallback?.release();
-          streamCallback = null;
-          controller.addError(error);
-          unawaited(controller.close());
-        } finally {
-          inputDataJson.release();
-        }
-      },
-      onCancel: () {
-        if (streamCallback != null) {
-          _cancelSession.call(_class, jvoid.type, [jniSession.session]);
-          streamCallback?.release();
-          streamCallback = null;
-        }
-      },
+    final done = Completer<void>();
+    final inputDataJson = _encodeInputDataListJson(inputData).toJString();
+    final callback = _ResponseCallback.implement(
+      _ResponseCallbackImplementation(
+        onNext: onText,
+        onDone: () => done.complete(),
+        onError: (error) => done.completeError(_nativeError(error)),
+      ),
     );
-
-    return controller.stream;
+    try {
+      _call(
+        () => _generateSessionContentStream.call(_class, jvoid.type, [
+          jniSession.session,
+          inputDataJson,
+          callback,
+        ]),
+      );
+      await done.future;
+    } finally {
+      inputDataJson.release();
+      callback.release();
+    }
   }
 
   @override
   void cancelSession(SessionHandle session) {
     final jniSession = session as _JniSessionHandle;
-    _cancelSession.call(_class, jvoid.type, [jniSession.session]);
+    _call(() => _cancelSession.call(_class, jvoid.type, [jniSession.session]));
   }
 
   @override
   Future<int> getTokenCount(ConversationHandle conversation) async {
     final jniConversation = conversation as _JniConversationHandle;
-    return _getTokenCount.call(_class, jint.type, [
-      jniConversation.conversation,
-    ]);
+    return _call(
+      () => _getTokenCount.call(_class, jint.type, [
+        jniConversation.conversation,
+      ]),
+    );
   }
 
   @override
@@ -737,9 +657,11 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
     ConversationHandle conversation,
   ) async {
     final jniConversation = conversation as _JniConversationHandle;
-    final benchmarkInfoJson = _getBenchmarkInfo
-        .call(_class, JString.type, [jniConversation.conversation])
-        .toDartString(releaseOriginal: true);
+    final benchmarkInfoJson = _call(
+      () => _getBenchmarkInfo
+          .call(_class, JString.type, [jniConversation.conversation])
+          .toDartString(releaseOriginal: true),
+    );
     return BenchmarkInfo.fromJsonString(benchmarkInfoJson);
   }
 
@@ -751,9 +673,11 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
     final jniConversation = conversation as _JniConversationHandle;
     final message = messageJson.toJString();
     try {
-      return _renderMessageToString
-          .call(_class, JString.type, [jniConversation.conversation, message])
-          .toDartString(releaseOriginal: true);
+      return _call<String>(
+        () => _renderMessageToString
+            .call(_class, JString.type, [jniConversation.conversation, message])
+            .toDartString(releaseOriginal: true),
+      );
     } finally {
       message.release();
     }
@@ -762,78 +686,85 @@ class _LiteRtLmJniRuntime implements LiteRtLmNativeRuntime {
   @override
   Future<String> renderPreface(ConversationHandle conversation) async {
     final jniConversation = conversation as _JniConversationHandle;
-    return _renderPreface
-        .call(_class, JString.type, [jniConversation.conversation])
-        .toDartString(releaseOriginal: true);
+    return _call(
+      () => _renderPreface
+          .call(_class, JString.type, [jniConversation.conversation])
+          .toDartString(releaseOriginal: true),
+    );
   }
 
   @override
-  void deleteConversation(ConversationHandle conversation) {
+  Future<void> deleteConversation(ConversationHandle conversation) async {
     final jniConversation = conversation as _JniConversationHandle;
-    _deleteConversation.call(_class, jvoid.type, [
-      jniConversation.conversation,
-    ]);
+    _call(
+      () => _deleteConversation.call(_class, jvoid.type, [
+        jniConversation.conversation,
+      ]),
+    );
     jniConversation.conversation.release();
   }
 
   @override
-  void deleteSession(SessionHandle session) {
+  Future<void> deleteSession(SessionHandle session) async {
     final jniSession = session as _JniSessionHandle;
-    _deleteSession.call(_class, jvoid.type, [jniSession.session]);
+    _call(() => _deleteSession.call(_class, jvoid.type, [jniSession.session]));
     jniSession.session.release();
   }
 
   @override
-  void deleteEngine(EngineHandle engine) {
+  Future<void> deleteEngine(EngineHandle engine) async {
     final jniEngine = engine as _JniEngineHandle;
-    _deleteEngine.call(_class, jvoid.type, [jniEngine.engine]);
+    _call(() => _deleteEngine.call(_class, jvoid.type, [jniEngine.engine]));
     jniEngine.engine.release();
   }
 
   @override
   void setMinimumLogLevel(LogSeverity severity) {
-    _setMinimumLogLevel.call(_class, jvoid.type, [JValueInt(severity.value)]);
+    _call(
+      () => _setMinimumLogLevel.call(_class, jvoid.type, [
+        JValueInt(severity.value),
+      ]),
+    );
   }
 
-  T _translateNativeException<T>(
-    LiteRtLmOperation expectedOperation,
-    T Function() call,
-  ) {
+  LiteRtLmNativeException _nativeError(JObject error) {
+    final message = _throwableMessage.callNullable(error, JString.type, []);
+    return LiteRtLmNativeException(
+      message?.toDartString(releaseOriginal: true) ?? error.toString(),
+      statusCode: error.isInstanceOf(_cancellationClass)
+          ? LiteRtLmStatusCode.cancelled
+          : null,
+    );
+  }
+
+  T _call<T>(T Function() call) {
     try {
       return call();
     } on JThrowable catch (error) {
-      if (!error.isInstanceOf(_nativeExceptionClass)) {
-        rethrow;
-      }
-
-      late final int code;
-      late final int operationValue;
       try {
-        code = _nativeExceptionGetCode.call(error, jint.type, []);
-        operationValue = _nativeExceptionGetOperation.call(
+        if (!error.isInstanceOf(_nativeExceptionClass)) {
+          throw _nativeError(error);
+        }
+        final code = _nativeExceptionGetCode.call(error, jint.type, []);
+        final operationValue = _nativeExceptionGetOperation.call(
           error,
           jint.type,
           [],
         );
+        final operation = LiteRtLmOperation.values.firstWhere(
+          (value) => value.nativeValue == operationValue,
+        );
+        if (code == LiteRtLmRuntimeException.outOfMemoryCode) {
+          throw LiteRtLmOutOfMemoryException(operation);
+        }
+        throw LiteRtLmRuntimeException(
+          'Native exception code $code during ${operation.name}.',
+          operation,
+          code: code,
+        );
       } finally {
         error.release();
       }
-
-      var operation = expectedOperation;
-      for (final candidate in LiteRtLmOperation.values) {
-        if (candidate.nativeValue == operationValue) {
-          operation = candidate;
-          break;
-        }
-      }
-      if (code == LiteRtLmNativeException.outOfMemoryCode) {
-        throw LiteRtLmOutOfMemoryException(operation);
-      }
-      throw LiteRtLmNativeException(
-        'Native exception code $code during ${operation.name}.',
-        operation,
-        code: code,
-      );
     }
   }
 }
@@ -842,12 +773,6 @@ class _JniEngineHandle implements EngineHandle {
   _JniEngineHandle(this.engine);
 
   final JObject engine;
-}
-
-class _JniCapabilitiesHandle implements CapabilitiesHandle {
-  _JniCapabilitiesHandle(this.capabilities);
-
-  final JObject capabilities;
 }
 
 class _JniConversationHandle implements ConversationHandle {

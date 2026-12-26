@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
-import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
 import '../litertlm/benchmark.dart';
+import '../litertlm/capabilities.dart';
 import '../litertlm/config.dart';
 import '../litertlm/exceptions.dart';
 import '../litertlm/message.dart';
@@ -18,8 +18,60 @@ const _codeAssetName = 'package:litertlm/native/ffi.dart';
 const _nativeFfiSupportAssetName =
     'package:litertlm/src/native_ffi_support.dart';
 const _samplerTypeTopP = 2;
-const _nativeCallSuccess = 0;
-const _nativeCallFailure = 1;
+
+typedef _OutHandle = Pointer<Pointer<Opaque>>;
+typedef _OutString = Pointer<Pointer<Utf8>>;
+
+void _check(int status) {
+  if (status == 0) return;
+  // The last error is thread-local, borrowed and not cleared on success.
+  final error = _getLastErrorMessage();
+  throw LiteRtLmNativeException(
+    error == nullptr
+        ? 'LiteRT-LM call failed ($status).'
+        : error.toDartString(),
+    statusCode: LiteRtLmStatusCode.fromValue(status),
+  );
+}
+
+Pointer<Opaque> _readHandle(int Function(_OutHandle) call) {
+  final out = calloc<Pointer<Opaque>>();
+  try {
+    _check(call(out));
+    if (out.value == nullptr) {
+      throw const LiteRtLmNativeException('LiteRT-LM returned a null handle.');
+    }
+    return out.value;
+  } finally {
+    calloc.free(out);
+  }
+}
+
+String _readString(int Function(_OutString) call) {
+  final out = calloc<Pointer<Utf8>>();
+  try {
+    _check(call(out));
+    if (out.value == nullptr) {
+      throw const LiteRtLmNativeException('LiteRT-LM returned a null string.');
+    }
+    return out.value.toDartString();
+  } finally {
+    calloc.free(out);
+  }
+}
+
+int _readSize(int Function(Pointer<Size>) call) => using<int>((arena) {
+  final out = arena<Size>();
+  _check(call(out));
+  return out.value;
+});
+
+double _readDouble(int Function(Pointer<Double>) call) =>
+    using<double>((arena) {
+      final out = arena<Double>();
+      _check(call(out));
+      return out.value;
+    });
 
 Pointer<Opaque> _invokeGuardedPointerCall(
   LiteRtLmOperation operation,
@@ -28,25 +80,21 @@ Pointer<Opaque> _invokeGuardedPointerCall(
   final status = calloc<Int32>();
   try {
     final result = invoke(status);
-    switch (status.value) {
-      case _nativeCallSuccess:
-      case _nativeCallFailure:
-        return result;
-      case LiteRtLmNativeException.outOfMemoryCode:
-        throw LiteRtLmOutOfMemoryException(operation);
-      case LiteRtLmNativeException.unexpectedExceptionCode:
-        throw LiteRtLmNativeException(
-          'Unexpected native exception during ${operation.name}.',
-          operation,
-          code: status.value,
-        );
-      default:
-        throw LiteRtLmNativeException(
-          'Unknown native call status ${status.value} during ${operation.name}.',
-          operation,
-          code: status.value,
-        );
+    if (status.value == -LiteRtLmRuntimeException.outOfMemoryCode) {
+      throw LiteRtLmOutOfMemoryException(operation);
     }
+    if (status.value < 0) {
+      throw LiteRtLmRuntimeException(
+        'Unexpected native exception during ${operation.name}.',
+        operation,
+        code: -status.value,
+      );
+    }
+    _check(status.value);
+    if (result == nullptr) {
+      throw LiteRtLmNativeException('No handle returned by ${operation.name}.');
+    }
+    return result;
   } finally {
     calloc.free(status);
   }
@@ -58,9 +106,6 @@ LiteRtLmNativeRuntime createFfiRuntime() => _LiteRtLmFfiRuntime();
 class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
   @override
   bool enableBenchmark = false;
-
-  @override
-  bool? enableSpeculativeDecoding;
 
   @override
   bool enableConversationConstrainedDecoding = false;
@@ -77,54 +122,99 @@ class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
   @override
   int? visualTokenBudget;
 
-  @override
-  EngineHandle createEngine(EngineConfig config) {
-    return _FfiEngineHandle(settings: _createEngineSettings(config));
+  bool _versionChecked = false;
+
+  void _ensureCompatible() {
+    if (_versionChecked) return;
+    using((arena) {
+      final major = arena<Int>();
+      final minor = arena<Int>();
+      final patch = arena<Int>();
+      try {
+        _check(_getApiVersion(major, minor, patch));
+      } on ArgumentError catch (error) {
+        throw LiteRtLmException(
+          'Cannot resolve LiteRT-LM C API version: $error',
+        );
+      }
+      if (major.value != 1 || minor.value < 2) {
+        throw LiteRtLmException(
+          'Expected LiteRT-LM C API 1.2 or newer 1.x, got '
+          '${major.value}.${minor.value}.${patch.value}.',
+        );
+      }
+      _versionChecked = true;
+    });
   }
 
   @override
-  CapabilitiesHandle createCapabilities(String modelPath) {
-    _throwIfCapabilitiesUnsupported();
-
-    final modelPathPointer = modelPath.toNativeUtf8();
-    Pointer<Opaque> loadedFile;
-    try {
-      loadedFile = _loadedFileCreate(modelPathPointer);
-    } finally {
-      malloc.free(modelPathPointer);
-    }
-    if (loadedFile == nullptr) {
-      throw LiteRtLmException(
-        'Could not load LiteRT-LM capabilities for model: $modelPath.',
+  Map<String, Object?> loadModelInfo(String modelPath) {
+    _ensureCompatible();
+    return using((arena) {
+      final path = modelPath.toNativeUtf8(allocator: arena);
+      final file = arena.using(
+        _readHandle((out) => _loadedFileCreate(path, out)),
+        _loadedFileDelete,
       );
-    }
-    return _FfiCapabilitiesHandle(pointer: loadedFile);
-  }
+      final integer = arena<Int>();
+      final topK = arena<Int32>();
+      final budget = arena<Int32>();
+      final context = arena<Uint32>();
+      final version = arena<Pointer<Utf8>>();
+      final flag = arena<Bool>();
+      bool readBool(int Function(Pointer<Opaque>, Pointer<Bool>) read) {
+        _check(read(file, flag));
+        return flag.value;
+      }
 
-  @override
-  bool hasSpeculativeDecodingSupport(CapabilitiesHandle capabilities) {
-    _throwIfCapabilitiesUnsupported();
-
-    final ffiCapabilities = capabilities as _FfiCapabilitiesHandle;
-    return _loadedFileHasSpeculativeDecodingSupport(ffiCapabilities.pointer);
-  }
-
-  @override
-  void deleteCapabilities(CapabilitiesHandle capabilities) {
-    _throwIfCapabilitiesUnsupported();
-
-    final ffiCapabilities = capabilities as _FfiCapabilitiesHandle;
-    _loadedFileDelete(ffiCapabilities.pointer);
-  }
-
-  void _throwIfCapabilitiesUnsupported() {
-    // Windows and Linux native packages do not currently export the
-    // litert_lm_loaded_file_* capabilities symbols used by the FFI bindings.
-    if (Platform.isWindows || Platform.isLinux) {
-      throw UnsupportedError(
-        'Capabilities is not supported by the LiteRT-LM FFI runtime on Windows or Linux.',
-      );
-    }
+      _check(_modelType(file, integer));
+      final modelType = integer.value;
+      _check(_minRuntimeVersion(file, version));
+      final contextStatus = _maxContextTokens(file, context);
+      final missing = LiteRtLmStatusCode.notFound.value;
+      if (contextStatus != missing) _check(contextStatus);
+      final budgetStatus = _maxVisionTokenBudget(file, budget);
+      if (budgetStatus != missing) _check(budgetStatus);
+      final result = <String, Object?>{
+        'modelType': modelType,
+        if (version.value != nullptr)
+          'minRuntimeVersion': version.value.toDartString(),
+        if (contextStatus == 0) 'maxContextTokens': context.value,
+        if (budgetStatus == 0) 'maxVisionTokenBudget': budget.value,
+        'isDynamicContext': readBool(_isDynamicContext),
+        'hasSpeculativeDecodingSupport': readBool(
+          _loadedFileHasSpeculativeDecodingSupport,
+        ),
+        'supportsThinking': readBool(_supportsThinking),
+        'supportsFunctionCalling': readBool(_supportsFunctionCalling),
+      };
+      if (modelType == ModelType.llm.index) {
+        final topP = arena<Float>();
+        final temperature = arena<Float>();
+        _check(_samplerType(file, integer));
+        _check(_samplerTopK(file, topK));
+        _check(_samplerTopP(file, topP));
+        _check(_samplerTemperature(file, temperature));
+        result['defaultSamplerParams'] = {
+          'type': integer.value,
+          'topK': topK.value,
+          'topP': topP.value,
+          'temperature': temperature.value,
+        };
+      }
+      final count = arena<Size>();
+      for (final modality in Modality.values) {
+        final index = modality.index;
+        _check(_supportsInputModality(file, index, flag));
+        if (!flag.value) continue;
+        _check(_supportedBackends(file, index, nullptr, 0, count));
+        final length = count.value;
+        final backends = arena<Int>(length == 0 ? 1 : length);
+        _check(_supportedBackends(file, index, backends, length, count));
+        result[modality.name] = [for (var i = 0; i < length; i++) backends[i]];
+      }
+      return result;
+    });
   }
 
   @override
@@ -133,166 +223,161 @@ class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
     required int prefillTokens,
     required int decodeTokens,
   }) async {
-    final engine = createEngine(config);
-    var initialized = false;
-    ConversationHandle? conversation;
+    final engine = _createEngine(
+      config,
+      prefillTokens: prefillTokens,
+      decodeTokens: decodeTokens,
+    );
     try {
-      final ffiEngine = engine as _FfiEngineHandle;
-      _engineSettingsEnableBenchmark(ffiEngine.settings);
-      _engineSettingsSetNumPrefillTokens(ffiEngine.settings, prefillTokens);
-      _engineSettingsSetNumDecodeTokens(ffiEngine.settings, decodeTokens);
-      await initializeEngine(engine);
-      initialized = true;
-      conversation = await createConversation(
+      final conversation = await createConversation(
         engine,
         const ConversationConfig(),
       );
-      await sendMessage(
-        conversation,
-        jsonEncode(
-          Message.user('Engine ignore this message in this mode.').toJson(),
-        ),
-      );
-      return await getBenchmarkInfo(conversation);
+      try {
+        await sendMessage(
+          conversation,
+          jsonEncode(
+            Message.user('Engine ignore this message in this mode.').toJson(),
+          ),
+          const SendOptions(),
+        );
+        return await getBenchmarkInfo(conversation);
+      } finally {
+        await deleteConversation(conversation);
+      }
     } finally {
-      if (conversation != null) {
-        deleteConversation(conversation);
-      }
-      if (initialized) {
-        deleteEngine(engine);
-      }
+      await deleteEngine(engine);
     }
   }
 
-  Pointer<Opaque> _createEngineSettings(EngineConfig config) {
-    final modelPath = config.modelPath.toNativeUtf8();
-    final backend = config.backend.name.toNativeUtf8();
-    final visionBackend = _toOptionalNativeUtf8(config.visionBackend?.name);
-    final audioBackend = _toOptionalNativeUtf8(config.audioBackend?.name);
-    final settings = _engineSettingsCreate(
-      modelPath,
-      backend,
-      visionBackend,
-      audioBackend,
-    );
-    malloc.free(modelPath);
-    malloc.free(backend);
-    _freeOptionalNativeUtf8(visionBackend);
-    _freeOptionalNativeUtf8(audioBackend);
+  @override
+  Future<EngineHandle> initializeEngine(EngineConfig config) async =>
+      _createEngine(config);
 
-    if (settings == nullptr) {
-      throw const LiteRtLmException(
-        'Could not create LiteRT-LM engine settings.',
-      );
+  _FfiEngineHandle _createEngine(
+    EngineConfig config, {
+    int? prefillTokens,
+    int? decodeTokens,
+  }) => using((arena) {
+    if (config.enableModelCache) {
+      throw UnsupportedError('enableModelCache is supported only on web.');
     }
+    _ensureCompatible();
+    Pointer<Utf8> backendName(Backend? backend) =>
+        backend?.name.toNativeUtf8(allocator: arena) ?? nullptr;
+    final settings = arena.using(
+      _readHandle(
+        (out) => _engineSettingsCreate(
+          config.modelPath.toNativeUtf8(allocator: arena),
+          backendName(config.backend),
+          backendName(config.visionBackend),
+          backendName(config.audioBackend),
+          out,
+        ),
+      ),
+      _engineSettingsDelete,
+    );
 
     if (config.backend case CpuBackend(:final threadCount?)) {
-      _engineSettingsSetNumThreads(settings, threadCount);
+      _check(_engineSettingsSetNumThreads(settings, threadCount));
     }
     if (config.audioBackend case CpuBackend(:final threadCount?)) {
-      _engineSettingsSetAudioNumThreads(settings, threadCount);
+      _check(_engineSettingsSetAudioNumThreads(settings, threadCount));
     }
 
-    final maxNumTokens = config.maxNumTokens;
-    if (maxNumTokens != null) {
-      _engineSettingsSetMaxNumTokens(settings, maxNumTokens);
+    if (config.maxNumTokens case final limit?) {
+      _check(_engineSettingsSetMaxNumTokens(settings, limit));
     }
-
-    final maxNumImages = config.maxNumImages;
-    if (maxNumImages != null) {
-      _engineSettingsSetMaxNumImages(settings, maxNumImages);
+    if (config.maxNumImages case final limit?) {
+      _check(_engineSettingsSetMaxNumImages(settings, limit));
     }
-
-    final visualTokenBudget = this.visualTokenBudget;
-    if (visualTokenBudget != null && visualTokenBudget > 0) {
-      _engineSettingsSetMaxVisionTokensPerImage(settings, visualTokenBudget);
+    if (visualTokenBudget case final budget? when budget > 0) {
+      _check(_engineSettingsSetMaxVisionTokensPerImage(settings, budget));
     }
 
     final cacheDir = config.cacheDir;
     if (cacheDir != null && cacheDir.isNotEmpty) {
-      final cacheDirPointer = cacheDir.toNativeUtf8();
-      try {
-        _engineSettingsSetCacheDir(settings, cacheDirPointer);
-      } finally {
-        malloc.free(cacheDirPointer);
-      }
+      _check(
+        _engineSettingsSetCacheDir(
+          settings,
+          cacheDir.toNativeUtf8(allocator: arena),
+        ),
+      );
     }
 
     if (config.backend case NpuBackend(:final nativeLibraryDir?)) {
       if (nativeLibraryDir.isNotEmpty) {
-        final nativeLibraryDirPointer = nativeLibraryDir.toNativeUtf8();
-        try {
+        _check(
           _engineSettingsSetLiteRtDispatchLibDir(
             settings,
-            nativeLibraryDirPointer,
-          );
-        } finally {
-          malloc.free(nativeLibraryDirPointer);
-        }
+            nativeLibraryDir.toNativeUtf8(allocator: arena),
+          ),
+        );
       }
     }
 
-    if (enableBenchmark) {
-      _engineSettingsEnableBenchmark(settings);
+    if (enableBenchmark || prefillTokens != null) {
+      _check(_engineSettingsEnableBenchmark(settings));
     }
-
-    final enableSpeculativeDecoding = this.enableSpeculativeDecoding;
-    if (enableSpeculativeDecoding != null) {
-      _engineSettingsSetEnableSpeculativeDecoding(
-        settings,
-        enableSpeculativeDecoding,
-      );
+    if (prefillTokens != null && decodeTokens != null) {
+      _check(_engineSettingsSetNumPrefillTokens(settings, prefillTokens));
+      _check(_engineSettingsSetNumDecodeTokens(settings, decodeTokens));
     }
+    _applySpeculation(
+      arena,
+      settings,
+      config.speculativeDecodingConfig,
+      _engineSettingsSetSpeculation,
+    );
 
     final loraRank = config.loraRank;
     if (loraRank != null) {
-      _engineSettingsSetLoraRank(settings, loraRank);
+      _check(_engineSettingsSetLoraRank(settings, loraRank));
       if (loraRank > 0) {
-        _setSupportedLoraRank(
-          settings,
-          loraRank,
-          _engineSettingsSetSupportedLoraRanks,
-          'LoRA',
-        );
+        final ranks = arena<Int>()..value = loraRank;
+        _check(_engineSettingsSetSupportedLoraRanks(settings, ranks, 1));
       }
     }
 
     final audioLoraRank = config.audioLoraRank;
     if (audioLoraRank != null) {
-      _engineSettingsSetAudioLoraRank(settings, audioLoraRank);
+      _check(_engineSettingsSetAudioLoraRank(settings, audioLoraRank));
       if (audioLoraRank > 0) {
-        _setSupportedLoraRank(
-          settings,
-          audioLoraRank,
-          _engineSettingsSetSupportedAudioLoraRanks,
-          'audio LoRA',
-        );
+        final ranks = arena<Int>()..value = audioLoraRank;
+        _check(_engineSettingsSetSupportedAudioLoraRanks(settings, ranks, 1));
       }
     }
 
-    return settings;
-  }
-
-  @override
-  Future<void> initializeEngine(EngineHandle engine) async {
-    final ffiEngine = engine as _FfiEngineHandle;
-
-    try {
-      final createdEngine = _invokeGuardedPointerCall(
+    return _FfiEngineHandle(
+      _invokeGuardedPointerCall(
         LiteRtLmOperation.engineInitialization,
         (status) => _guardedEngineCreate(
           Native.addressOf(_engineCreate),
-          ffiEngine.settings,
+          settings,
           status,
         ),
-      );
-      if (createdEngine == nullptr) {
-        throw const LiteRtLmException('Could not create LiteRT-LM engine.');
-      }
-      ffiEngine.pointer = createdEngine;
-    } finally {
-      _engineSettingsDelete(ffiEngine.settings);
+      ),
+    );
+  });
+
+  void _applySpeculation(
+    Arena arena,
+    Pointer<Opaque> target,
+    SpeculativeDecodingConfig? config,
+    int Function(Pointer<Opaque>, Pointer<Opaque>) setter,
+  ) {
+    if (config == null) return;
+    final spec = arena.using(
+      _readHandle(_speculationCreate),
+      _speculationDelete,
+    );
+    if (config.mode case final mode?) {
+      _check(_speculationSetMode(spec, mode.index));
     }
+    if (config.lenience case final lenience?) {
+      _check(_speculationSetLenience(spec, lenience));
+    }
+    _check(setter(target, spec));
   }
 
   @override
@@ -307,47 +392,27 @@ class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
     }
 
     final ffiEngine = engine as _FfiEngineHandle;
-    final conversationConfig = _conversationConfigCreate();
-    if (conversationConfig == nullptr) {
-      throw const LiteRtLmException(
-        'Could not create LiteRT-LM conversation config.',
+    return using<_FfiConversationHandle>((arena) {
+      final conversationConfig = arena.using(
+        _readHandle(_conversationConfigCreate),
+        _conversationConfigDelete,
       );
-    }
-
-    Pointer<Opaque> sessionConfig = nullptr;
-    try {
-      sessionConfig = _sessionConfigCreate();
-      if (sessionConfig == nullptr) {
-        throw const LiteRtLmException(
-          'Could not create LiteRT-LM session config.',
-        );
-      }
-
-      _applySessionConfig(sessionConfig, config.sessionConfig);
-
-      _conversationConfigSetSessionConfig(conversationConfig, sessionConfig);
-      _applyConversationConfig(conversationConfig, config);
+      final sessionConfig = _createSessionConfig(arena, config);
+      _check(
+        _conversationConfigSetSessionConfig(conversationConfig, sessionConfig),
+      );
+      _applyConversationConfig(arena, conversationConfig, config);
       final conversation = _invokeGuardedPointerCall(
         LiteRtLmOperation.conversationCreation,
         (status) => _guardedConversationCreate(
           Native.addressOf(_conversationCreate),
-          ffiEngine.pointer!,
+          ffiEngine.pointer,
           conversationConfig,
           status,
         ),
       );
-      if (conversation == nullptr) {
-        throw const LiteRtLmException(
-          'Could not create LiteRT-LM conversation.',
-        );
-      }
       return _FfiConversationHandle(pointer: conversation);
-    } finally {
-      if (sessionConfig != nullptr) {
-        _sessionConfigDelete(sessionConfig);
-      }
-      _conversationConfigDelete(conversationConfig);
-    }
+    });
   }
 
   @override
@@ -356,134 +421,96 @@ class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
     SessionConfig config,
   ) async {
     final ffiEngine = engine as _FfiEngineHandle;
-    final sessionConfig = _sessionConfigCreate();
-    if (sessionConfig == nullptr) {
-      throw const LiteRtLmException(
-        'Could not create LiteRT-LM session config.',
-      );
-    }
-
-    try {
-      _applySessionConfig(sessionConfig, config);
+    return using<_FfiSessionHandle>((arena) {
+      final sessionConfig = _createSessionConfig(arena, config);
       final session = _invokeGuardedPointerCall(
         LiteRtLmOperation.sessionCreation,
         (status) => _guardedEngineCreateSession(
           Native.addressOf(_engineCreateSession),
-          ffiEngine.pointer!,
+          ffiEngine.pointer,
           sessionConfig,
           status,
         ),
       );
-      if (session == nullptr) {
-        throw const LiteRtLmException('Could not create LiteRT-LM session.');
-      }
       return _FfiSessionHandle(pointer: session);
-    } finally {
-      _sessionConfigDelete(sessionConfig);
-    }
+    });
+  }
+
+  @override
+  Future<ConversationHandle> cloneConversation(
+    ConversationHandle conversation,
+  ) async {
+    final pointer = (conversation as _FfiConversationHandle).pointer;
+    return _FfiConversationHandle(
+      pointer: _readHandle((out) => _conversationClone(pointer, out)),
+    );
+  }
+
+  @override
+  Future<SessionHandle> cloneSession(SessionHandle session) async {
+    final pointer = (session as _FfiSessionHandle).pointer;
+    return _FfiSessionHandle(
+      pointer: _readHandle((out) => _sessionClone(pointer, out)),
+    );
   }
 
   @override
   Future<Message> sendMessage(
     ConversationHandle conversation,
-    String messageJson, {
-    String? extraContextJson,
-    int? maxOutputTokens,
-  }) async {
-    final ffiConversation = conversation as _FfiConversationHandle;
-    final optionalArgs = _createConversationOptionalArgs(maxOutputTokens);
-    final messageJsonPointer = messageJson.toNativeUtf8();
-    final extraContextPointer = _toOptionalNativeUtf8(extraContextJson);
-    Pointer<Opaque> response;
-    try {
-      response = _conversationSendMessage(
-        ffiConversation.pointer,
-        messageJsonPointer,
-        extraContextPointer,
-        optionalArgs,
+    String messageJson,
+    SendOptions options,
+  ) async {
+    final pointer = (conversation as _FfiConversationHandle).pointer;
+    return _withMessage<Message>(messageJson, options, (
+      message,
+      context,
+      args,
+    ) {
+      final response = _readHandle(
+        (out) => _conversationSendMessage(pointer, message, context, args, out),
       );
-    } finally {
-      _deleteConversationOptionalArgs(optionalArgs);
-      malloc.free(messageJsonPointer);
-      _freeOptionalNativeUtf8(extraContextPointer);
-    }
-    if (response == nullptr) {
-      throw const LiteRtLmException('Could not send LiteRT-LM message.');
-    }
-
-    try {
-      final responseString = _jsonResponseGetString(response);
-      if (responseString == nullptr) {
-        throw const LiteRtLmException('Could not read LiteRT-LM response.');
+      try {
+        return Message.fromJsonString(
+          _readString((out) => _jsonResponseGetString(response, out)),
+        );
+      } finally {
+        _jsonResponseDelete(response);
       }
-      return Message.fromJsonString(responseString.toDartString());
-    } finally {
-      _jsonResponseDelete(response);
-    }
+    });
   }
 
   @override
   Future<void> sendMessageWithCallback(
     ConversationHandle conversation,
-    String messageJson, {
-    String? extraContextJson,
-    int? maxOutputTokens,
-    required void Function(Message message) onMessage,
-    required void Function() onDone,
-    required void Function(Object error, StackTrace stackTrace) onError,
-  }) {
-    final ffiConversation = conversation as _FfiConversationHandle;
-    final optionalArgs = _createConversationOptionalArgs(maxOutputTokens);
-    final messageJsonPointer = messageJson.toNativeUtf8();
-    final extraContextPointer = _toOptionalNativeUtf8(extraContextJson);
-    late final _FfiStreamCallback streamCallback;
-    final callback = NativeCallable<_DartStreamCallbackNative>.listener((
-      Pointer<Utf8> chunk,
-      bool isFinal,
-      Pointer<Utf8> errorMessage,
-    ) {
-      _handleStreamCallback(streamCallback, chunk, isFinal, errorMessage);
-    });
-    final callbackRegistration = _createStreamCallbackRegistration(callback);
-    streamCallback = _FfiStreamCallback(
-      onMessage: onMessage,
-      onDone: onDone,
-      onError: onError,
-      conversation: ffiConversation.pointer,
-      callback: callback,
-      callbackContext: callbackRegistration.context,
-      messageJsonPointer: messageJsonPointer,
-      extraContextPointer: extraContextPointer,
+    String messageJson,
+    SendOptions options,
+    void Function(Message message) onMessage,
+  ) {
+    final pointer = (conversation as _FfiConversationHandle).pointer;
+    return _runStream(
+      (callback, data) {
+        _withMessage<void>(messageJson, options, (message, context, args) {
+          _check(
+            _conversationSendMessageStream(
+              pointer,
+              message,
+              context,
+              args,
+              callback,
+              data,
+            ),
+          );
+        });
+      },
+      onText: (json) => onMessage(Message.fromJsonString(json)),
+      onEnd: onMessage,
     );
-
-    final int result;
-    try {
-      result = _conversationSendMessageStream(
-        ffiConversation.pointer,
-        messageJsonPointer,
-        extraContextPointer,
-        optionalArgs,
-        callbackRegistration.function,
-        callbackRegistration.data,
-      );
-    } finally {
-      _deleteConversationOptionalArgs(optionalArgs);
-    }
-
-    if (result != 0) {
-      streamCallback.error = LiteRtLmException(
-        'Could not start LiteRT-LM message stream: $result.',
-      );
-      streamCallback.stackTrace = StackTrace.current;
-      scheduleMicrotask(() => _disposeFfiStream(streamCallback));
-    }
-    return streamCallback.done.future;
   }
 
   @override
   void cancelConversation(ConversationHandle conversation) {
     final ffiConversation = conversation as _FfiConversationHandle;
-    _conversationCancelProcess(ffiConversation.pointer);
+    _check(_conversationCancelProcess(ffiConversation.pointer));
   }
 
   @override
@@ -495,24 +522,17 @@ class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
       throw const LiteRtLmException('Session prefill requires input data.');
     }
     final ffiSession = session as _FfiSessionHandle;
-    final result = _withInputData(
-      inputData,
-      (inputs, count) => _sessionRunPrefill(ffiSession.pointer, inputs, count),
-    );
-    if (result != 0) {
-      throw LiteRtLmException(
-        'Could not run LiteRT-LM session prefill: $result.',
-      );
-    }
+    _withInputData<void>(inputData, (inputs, count) {
+      _check(_sessionRunPrefill(ffiSession.pointer, inputs, count));
+    });
   }
 
   @override
   Future<String> runSessionDecode(SessionHandle session) async {
     final ffiSession = session as _FfiSessionHandle;
-    final responses = _sessionRunDecode(ffiSession.pointer);
-    if (responses == nullptr) {
-      throw const LiteRtLmException('Could not run LiteRT-LM session decode.');
-    }
+    final responses = _readHandle(
+      (out) => _sessionRunDecode(ffiSession.pointer, out),
+    );
     return _responsesFirstText(responses);
   }
 
@@ -524,100 +544,48 @@ class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
     final ffiSession = session as _FfiSessionHandle;
     final responses = _withInputData(
       inputData,
-      (inputs, count) =>
-          _sessionGenerateContent(ffiSession.pointer, inputs, count),
+      (inputs, count) => _readHandle(
+        (out) =>
+            _sessionGenerateContent(ffiSession.pointer, inputs, count, out),
+      ),
     );
-    if (responses == nullptr) {
-      throw const LiteRtLmException(
-        'Could not generate LiteRT-LM session content.',
-      );
-    }
     return _responsesFirstText(responses);
   }
 
   @override
-  Stream<String> generateSessionContentStream(
+  Future<void> generateSessionContentStream(
     SessionHandle session,
     List<InputData> inputData,
+    void Function(String text) onText,
   ) {
     final ffiSession = session as _FfiSessionHandle;
-    late StreamController<String> controller;
-    _FfiTextStreamCallback? streamCallback;
-
-    controller = StreamController<String>(
-      onListen: () {
-        late final _FfiTextStreamCallback currentStreamCallback;
-        final callback = NativeCallable<_DartStreamCallbackNative>.listener((
-          Pointer<Utf8> chunk,
-          bool isFinal,
-          Pointer<Utf8> errorMessage,
-        ) {
-          _handleTextStreamCallback(
-            currentStreamCallback,
-            chunk,
-            isFinal,
-            errorMessage,
-          );
-        });
-        final callbackRegistration = _createStreamCallbackRegistration(
-          callback,
-        );
-        currentStreamCallback = _FfiTextStreamCallback(
-          controller: controller,
-          session: ffiSession.pointer,
-          callback: callback,
-          callbackContext: callbackRegistration.context,
-        );
-        streamCallback = currentStreamCallback;
-
-        final result = _withInputData(
-          inputData,
-          (inputs, count) => _sessionGenerateContentStream(
+    return _runStream((callback, data) {
+      _withInputData<void>(inputData, (inputs, count) {
+        _check(
+          _sessionGenerateContentStream(
             ffiSession.pointer,
             inputs,
             count,
-            callbackRegistration.function,
-            callbackRegistration.data,
+            callback,
+            data,
           ),
         );
-
-        if (result != 0) {
-          controller.addError(
-            LiteRtLmException(
-              'Could not start LiteRT-LM session content stream: $result.',
-            ),
-          );
-          scheduleMicrotask(() => _disposeFfiTextStream(currentStreamCallback));
-        }
-      },
-      onCancel: () {
-        final callback = streamCallback;
-        if (callback == null || callback.isDone) {
-          return null;
-        }
-        callback.isCanceled = true;
-        _sessionCancelProcess(callback.session);
-        return callback.done.future;
-      },
-    );
-
-    return controller.stream;
+      });
+    }, onText: onText);
   }
 
   @override
   void cancelSession(SessionHandle session) {
     final ffiSession = session as _FfiSessionHandle;
-    _sessionCancelProcess(ffiSession.pointer);
+    _check(_sessionCancelProcess(ffiSession.pointer));
   }
 
   @override
   Future<int> getTokenCount(ConversationHandle conversation) async {
     final ffiConversation = conversation as _FfiConversationHandle;
-    final tokenCount = _conversationGetTokenCount(ffiConversation.pointer);
-    if (tokenCount < 0) {
-      throw const LiteRtLmException('Could not get LiteRT-LM token count.');
-    }
-    return tokenCount;
+    return _readSize(
+      (out) => _conversationGetTokenCount(ffiConversation.pointer, out),
+    );
   }
 
   @override
@@ -625,47 +593,67 @@ class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
     ConversationHandle conversation,
   ) async {
     final ffiConversation = conversation as _FfiConversationHandle;
-    final benchmarkInfo = _conversationGetBenchmarkInfo(
-      ffiConversation.pointer,
-    );
-    if (benchmarkInfo == nullptr) {
-      throw const LiteRtLmException('Could not get LiteRT-LM benchmark info.');
-    }
-    try {
-      final numPrefillTurns = _benchmarkInfoGetNumPrefillTurns(benchmarkInfo);
-      final numDecodeTurns = _benchmarkInfoGetNumDecodeTurns(benchmarkInfo);
-      final lastPrefillTurn = numPrefillTurns - 1;
-      final lastDecodeTurn = numDecodeTurns - 1;
-      return BenchmarkInfo(
-        initTimeInSecond: _benchmarkInfoGetTotalInitTimeInSecond(benchmarkInfo),
-        timeToFirstTokenInSecond: _benchmarkInfoGetTimeToFirstToken(
-          benchmarkInfo,
+    return using<BenchmarkInfo>((arena) {
+      final info = arena.using(
+        _readHandle(
+          (out) => _conversationGetBenchmarkInfo(ffiConversation.pointer, out),
         ),
-        lastPrefillTokenCount: numPrefillTurns > 0
-            ? _benchmarkInfoGetPrefillTokenCountAt(
-                benchmarkInfo,
-                lastPrefillTurn,
+        _benchmarkInfoDelete,
+      );
+      final maxTokens = arena<Int>();
+      _check(_benchmarkInfoGetMaxNumTokens(info, maxTokens));
+      final prefill = _readSize(
+        (out) => _benchmarkInfoGetNumPrefillTurns(info, out),
+      );
+      final decode = _readSize(
+        (out) => _benchmarkInfoGetNumDecodeTurns(info, out),
+      );
+      return BenchmarkInfo(
+        maxNumTokens: maxTokens.value,
+        initTimeInSecond: _readDouble(
+          (out) => _benchmarkInfoGetTotalInitTimeInSecond(info, out),
+        ),
+        timeToFirstTokenInSecond: _readDouble(
+          (out) => _benchmarkInfoGetTimeToFirstToken(info, out),
+        ),
+        initToFirstTokenTimeInSecond: _readDouble(
+          (out) => _benchmarkInfoGetInitToFirstToken(info, out),
+        ),
+        lastPrefillTokenCount: prefill > 0
+            ? _readSize(
+                (out) => _benchmarkInfoGetPrefillTokenCountAt(
+                  info,
+                  prefill - 1,
+                  out,
+                ),
               )
             : 0,
-        lastDecodeTokenCount: numDecodeTurns > 0
-            ? _benchmarkInfoGetDecodeTokenCountAt(benchmarkInfo, lastDecodeTurn)
-            : 0,
-        lastPrefillTokensPerSecond: numPrefillTurns > 0
-            ? _benchmarkInfoGetPrefillTokensPerSecondAt(
-                benchmarkInfo,
-                lastPrefillTurn,
+        lastDecodeTokenCount: decode > 0
+            ? _readSize(
+                (out) =>
+                    _benchmarkInfoGetDecodeTokenCountAt(info, decode - 1, out),
               )
             : 0,
-        lastDecodeTokensPerSecond: numDecodeTurns > 0
-            ? _benchmarkInfoGetDecodeTokensPerSecondAt(
-                benchmarkInfo,
-                lastDecodeTurn,
+        lastPrefillTokensPerSecond: prefill > 0
+            ? _readDouble(
+                (out) => _benchmarkInfoGetPrefillTokensPerSecondAt(
+                  info,
+                  prefill - 1,
+                  out,
+                ),
+              )
+            : 0,
+        lastDecodeTokensPerSecond: decode > 0
+            ? _readDouble(
+                (out) => _benchmarkInfoGetDecodeTokensPerSecondAt(
+                  info,
+                  decode - 1,
+                  out,
+                ),
               )
             : 0,
       );
-    } finally {
-      _benchmarkInfoDelete(benchmarkInfo);
-    }
+    });
   }
 
   @override
@@ -675,124 +663,209 @@ class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
   ) async {
     final ffiConversation = conversation as _FfiConversationHandle;
     final messageJsonPointer = messageJson.toNativeUtf8();
-    Pointer<Utf8> rendered;
     try {
-      rendered = _conversationRenderMessageToString(
-        ffiConversation.pointer,
-        messageJsonPointer,
+      return _readString(
+        (out) => _conversationRenderMessageToString(
+          ffiConversation.pointer,
+          messageJsonPointer,
+          out,
+        ),
       );
     } finally {
       malloc.free(messageJsonPointer);
     }
-    if (rendered == nullptr) {
-      throw const LiteRtLmException('Could not render LiteRT-LM message.');
-    }
-    return rendered.toDartString();
   }
 
   @override
   Future<String> renderPreface(ConversationHandle conversation) async {
     final ffiConversation = conversation as _FfiConversationHandle;
-    final rendered = _conversationRenderPrefaceToString(
-      ffiConversation.pointer,
+    return _readString(
+      (out) => _conversationRenderPrefaceToString(ffiConversation.pointer, out),
     );
-    if (rendered == nullptr) {
-      throw const LiteRtLmException('Could not render LiteRT-LM preface.');
-    }
-    return rendered.toDartString();
   }
 
   @override
-  void deleteConversation(ConversationHandle conversation) {
+  Future<void> deleteConversation(ConversationHandle conversation) async {
     final ffiConversation = conversation as _FfiConversationHandle;
     _conversationDelete(ffiConversation.pointer);
   }
 
   @override
-  void deleteSession(SessionHandle session) {
+  Future<void> deleteSession(SessionHandle session) async {
     final ffiSession = session as _FfiSessionHandle;
     _sessionDelete(ffiSession.pointer);
   }
 
   @override
-  void deleteEngine(EngineHandle engine) {
+  Future<void> deleteEngine(EngineHandle engine) async {
     final ffiEngine = engine as _FfiEngineHandle;
-    final pointer = ffiEngine.pointer;
-    if (pointer != null) {
-      _engineDelete(pointer);
-      ffiEngine.pointer = null;
-    }
+    _engineDelete(ffiEngine.pointer);
   }
 
   @override
   void setMinimumLogLevel(LogSeverity severity) {
-    _setMinimumLogLevel(severity.value);
+    _ensureCompatible();
+    _check(_setMinimumLogLevel(severity.value));
   }
 
-  Pointer<Utf8> _toOptionalNativeUtf8(String? value) {
-    if (value == null) {
-      return nullptr.cast<Utf8>();
+  Pointer<Opaque> _createSessionConfig(Arena arena, GenerationConfig config) {
+    final session = arena.using(
+      _readHandle(_sessionConfigCreate),
+      _sessionConfigDelete,
+    );
+    if (config.samplerConfig case final sampler?) {
+      final params = arena.using(
+        _readHandle((out) => _samplerParamsCreate(_samplerTypeTopP, out)),
+        _samplerParamsDelete,
+      );
+      _check(_samplerParamsSetTopK(params, sampler.topK));
+      _check(_samplerParamsSetTopP(params, sampler.topP));
+      _check(_samplerParamsSetTemperature(params, sampler.temperature));
+      _check(_samplerParamsSetSeed(params, sampler.seed));
+      _check(_sessionConfigSetSamplerParams(session, params));
     }
-    return value.toNativeUtf8();
-  }
-
-  void _freeOptionalNativeUtf8(Pointer<Utf8> value) {
-    if (value != nullptr) {
-      malloc.free(value);
+    if (config.loraConfig?.loraPath case final path?) {
+      _check(
+        _sessionConfigSetLoraPath(session, path.toNativeUtf8(allocator: arena)),
+      );
     }
+    if (config.loraConfig?.audioLoraPath case final path?) {
+      _check(
+        _sessionConfigSetAudioLoraPath(
+          session,
+          path.toNativeUtf8(allocator: arena),
+        ),
+      );
+    }
+    if (config.maxOutputTokens case final limit?) {
+      _check(_sessionConfigSetMaxOutputTokens(session, limit));
+    }
+    if (config case SessionConfig(:final applyPromptTemplateInSession?)) {
+      _check(
+        _sessionConfigSetApplyPromptTemplate(
+          session,
+          applyPromptTemplateInSession,
+        ),
+      );
+    }
+    _applySpeculation(
+      arena,
+      session,
+      config.speculativeDecodingConfig,
+      _sessionConfigSetSpeculation,
+    );
+    return session;
   }
 
-  void _applySessionConfig(
-    Pointer<Opaque> nativeSessionConfig,
-    SessionConfig? dartSessionConfig,
+  void _applyConversationConfig(
+    Arena arena,
+    Pointer<Opaque> target,
+    ConversationConfig config,
   ) {
-    if (dartSessionConfig == null) {
-      return;
+    Pointer<Utf8> json(Object value) =>
+        jsonEncode(value).toNativeUtf8(allocator: arena);
+    if (config.systemMessage case final system?) {
+      _check(
+        _conversationConfigSetSystemMessage(target, json(system.contents)),
+      );
     }
-
-    final samplerConfig = dartSessionConfig.samplerConfig;
-    if (samplerConfig != null) {
-      final samplerParams = _samplerParamsCreate(_samplerTypeTopP);
-      if (samplerParams == nullptr) {
-        throw const LiteRtLmException(
-          'Could not create LiteRT-LM sampler parameters.',
-        );
-      }
-      try {
-        _samplerParamsSetTopK(samplerParams, samplerConfig.topK);
-        _samplerParamsSetTopP(samplerParams, samplerConfig.topP);
-        _samplerParamsSetTemperature(samplerParams, samplerConfig.temperature);
-        _samplerParamsSetSeed(samplerParams, samplerConfig.seed);
-        _sessionConfigSetSamplerParams(nativeSessionConfig, samplerParams);
-      } finally {
-        _samplerParamsDelete(samplerParams);
-      }
+    if (config.initialMessages.isNotEmpty) {
+      _check(
+        _conversationConfigSetMessages(target, json(config.initialMessages)),
+      );
     }
-
-    final loraConfig = dartSessionConfig.loraConfig;
-    _setLoraPath(
-      nativeSessionConfig,
-      loraConfig?.loraPath,
-      _sessionConfigSetLoraPath,
-    );
-    _setLoraPath(
-      nativeSessionConfig,
-      loraConfig?.audioLoraPath,
-      _sessionConfigSetAudioLoraPath,
-    );
-    final maxOutputTokens = dartSessionConfig.maxOutputTokens;
-    if (maxOutputTokens != null) {
-      _sessionConfigSetMaxOutputTokens(nativeSessionConfig, maxOutputTokens);
+    if (config.tools.isNotEmpty) {
+      final tools = config.tools
+          .map((tool) => tool.getToolDescription())
+          .toList(growable: false);
+      _check(_conversationConfigSetTools(target, json(tools)));
     }
-    final applyPromptTemplateInSession =
-        dartSessionConfig.applyPromptTemplateInSession;
-    if (applyPromptTemplateInSession != null) {
-      _sessionConfigSetApplyPromptTemplate(
-        nativeSessionConfig,
-        applyPromptTemplateInSession,
+    if (config.extraContext.isNotEmpty) {
+      _check(
+        _conversationConfigSetExtraContext(target, json(config.extraContext)),
+      );
+    }
+    if (config.chatTemplate case final template?) {
+      _check(
+        _conversationConfigSetPromptTemplate(
+          target,
+          template.toNativeUtf8(allocator: arena),
+        ),
+      );
+    }
+    if (config.enableResponseFormat) {
+      const llGuidance = 1;
+      _check(_conversationConfigSetConstraintProvider(target, llGuidance));
+    }
+    if (enableConversationConstrainedDecoding || config.enableResponseFormat) {
+      _check(_conversationConfigSetEnableConstrainedDecoding(target, true));
+    }
+    if (filterChannelContentFromKvCache case final filter?) {
+      _check(
+        _conversationConfigSetFilterChannelContentFromKvCache(target, filter),
+      );
+    }
+    if (enableConversationToolCallStreaming) {
+      _check(
+        _conversationConfigSetStreamToolCalls(
+          target,
+          true,
+          conversationToolCallStreamingChannelName.toNativeUtf8(
+            allocator: arena,
+          ),
+        ),
       );
     }
   }
+
+  T _withMessage<T>(
+    String message,
+    SendOptions options,
+    T Function(Pointer<Utf8>, Pointer<Utf8>, Pointer<Opaque>) send,
+  ) => using<T>((arena) {
+    final context = options.extraContext;
+    final budget = visualTokenBudget;
+    final limit = options.maxOutputTokens;
+    final format = options.responseFormat;
+    final choice = options.toolChoice;
+    Pointer<Opaque> args = nullptr;
+    if (budget != null || limit != null || format != null || choice != null) {
+      args = arena.using(
+        _readHandle(_conversationOptionalArgsCreate),
+        _conversationOptionalArgsDelete,
+      );
+      if (budget != null) {
+        _check(_conversationOptionalArgsSetVisualTokenBudget(args, budget));
+      }
+      if (limit != null) {
+        _check(_conversationOptionalArgsSetMaxOutputTokens(args, limit));
+      }
+      if (choice != null) {
+        _check(
+          _conversationOptionalArgsSetToolChoice(
+            args,
+            jsonEncode(choice.toJson()).toNativeUtf8(allocator: arena),
+          ),
+        );
+      }
+      if (format != null) {
+        _check(
+          _conversationOptionalArgsSetConstraint(
+            args,
+            format.type,
+            format.schemaOrPattern.toNativeUtf8(allocator: arena),
+          ),
+        );
+      }
+    }
+    return send(
+      message.toNativeUtf8(allocator: arena),
+      context == null
+          ? nullptr
+          : jsonEncode(context).toNativeUtf8(allocator: arena),
+      args,
+    );
+  });
 
   T _withInputData<T>(
     List<InputData> inputData,
@@ -820,17 +893,10 @@ class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
           if (bytes.isNotEmpty) {
             data.asTypedList(allocationSize).setAll(0, bytes);
           }
-          final nativeInput = _inputDataCreate(
-            type,
-            data.cast<Void>(),
-            bytes.length,
+          inputs[index] = _readHandle(
+            (out) =>
+                _inputDataCreate(type, data.cast<Void>(), bytes.length, out),
           );
-          if (nativeInput == nullptr) {
-            throw const LiteRtLmException(
-              'Could not create LiteRT-LM input data.',
-            );
-          }
-          inputs[index] = nativeInput;
         } finally {
           calloc.free(data);
         }
@@ -850,173 +916,21 @@ class _LiteRtLmFfiRuntime implements LiteRtLmNativeRuntime {
 
   String _responsesFirstText(Pointer<Opaque> responses) {
     try {
-      if (_responsesGetNumCandidates(responses) <= 0) {
-        return '';
-      }
-      final text = _responsesGetResponseTextAt(responses, 0);
-      if (text == nullptr) {
-        return '';
-      }
-      return text.toDartString();
+      final count = _readSize(
+        (out) => _responsesGetNumCandidates(responses, out),
+      );
+      if (count == 0) return '';
+      return _readString(
+        (out) => _responsesGetResponseTextAt(responses, 0, out),
+      );
     } finally {
       _responsesDelete(responses);
-    }
-  }
-
-  void _setLoraPath(
-    Pointer<Opaque> sessionConfig,
-    String? path,
-    int Function(Pointer<Opaque>, Pointer<Utf8>) setter,
-  ) {
-    if (path == null) {
-      return;
-    }
-
-    final pathPointer = path.toNativeUtf8();
-    try {
-      final result = setter(sessionConfig, pathPointer);
-      if (result != 0) {
-        throw LiteRtLmException('Could not set LiteRT-LM LoRA path: $path.');
-      }
-    } finally {
-      malloc.free(pathPointer);
-    }
-  }
-
-  void _setSupportedLoraRank(
-    Pointer<Opaque> settings,
-    int rank,
-    int Function(Pointer<Opaque>, Pointer<Int>, int) setter,
-    String label,
-  ) {
-    final ranks = calloc<Int>();
-    try {
-      ranks.value = rank;
-      final result = setter(settings, ranks, 1);
-      if (result != 0) {
-        throw LiteRtLmException(
-          'Could not set supported LiteRT-LM $label ranks.',
-        );
-      }
-    } finally {
-      calloc.free(ranks);
-    }
-  }
-
-  void _applyConversationConfig(
-    Pointer<Opaque> conversationConfig,
-    ConversationConfig config,
-  ) {
-    final systemMessage = config.systemMessage;
-    if (systemMessage != null) {
-      final systemMessageJson = jsonEncode(systemMessage.contents.toJson());
-      _withNativeUtf8(systemMessageJson, (pointer) {
-        _conversationConfigSetSystemMessage(conversationConfig, pointer);
-      });
-    }
-
-    if (config.initialMessages.isNotEmpty) {
-      final messages = config.initialMessages
-          .map((message) => message.toJson())
-          .toList(growable: false);
-      _withNativeUtf8(jsonEncode(messages), (pointer) {
-        _conversationConfigSetMessages(conversationConfig, pointer);
-      });
-    }
-
-    if (config.tools.isNotEmpty) {
-      final tools = config.tools
-          .map((tool) => tool.getToolDescription())
-          .toList(growable: false);
-      _withNativeUtf8(jsonEncode(tools), (pointer) {
-        _conversationConfigSetTools(conversationConfig, pointer);
-      });
-    }
-
-    if (config.extraContext.isNotEmpty) {
-      _withNativeUtf8(jsonEncode(config.extraContext), (pointer) {
-        _conversationConfigSetExtraContext(conversationConfig, pointer);
-      });
-    }
-
-    if (enableConversationConstrainedDecoding) {
-      _conversationConfigSetEnableConstrainedDecoding(conversationConfig, true);
-    }
-
-    final filterChannelContentFromKvCache =
-        this.filterChannelContentFromKvCache;
-    if (filterChannelContentFromKvCache != null) {
-      _conversationConfigSetFilterChannelContentFromKvCache(
-        conversationConfig,
-        filterChannelContentFromKvCache,
-      );
-    }
-
-    if (enableConversationToolCallStreaming) {
-      _withNativeUtf8(conversationToolCallStreamingChannelName, (
-        channelNamePointer,
-      ) {
-        _conversationConfigSetStreamToolCalls(
-          conversationConfig,
-          true,
-          channelNamePointer,
-        );
-      });
-    }
-  }
-
-  Pointer<Opaque> _createConversationOptionalArgs(int? maxOutputTokens) {
-    final visualTokenBudget = this.visualTokenBudget;
-    if (visualTokenBudget == null && maxOutputTokens == null) {
-      return nullptr;
-    }
-
-    final optionalArgs = _conversationOptionalArgsCreate();
-    if (optionalArgs == nullptr) {
-      throw const LiteRtLmException(
-        'Could not create LiteRT-LM conversation optional args.',
-      );
-    }
-    if (visualTokenBudget != null) {
-      _conversationOptionalArgsSetVisualTokenBudget(
-        optionalArgs,
-        visualTokenBudget,
-      );
-    }
-    if (maxOutputTokens != null) {
-      _conversationOptionalArgsSetMaxOutputTokens(
-        optionalArgs,
-        maxOutputTokens,
-      );
-    }
-    return optionalArgs;
-  }
-
-  void _deleteConversationOptionalArgs(Pointer<Opaque> optionalArgs) {
-    if (optionalArgs != nullptr) {
-      _conversationOptionalArgsDelete(optionalArgs);
-    }
-  }
-
-  void _withNativeUtf8(String value, void Function(Pointer<Utf8>) callback) {
-    final pointer = value.toNativeUtf8();
-    try {
-      callback(pointer);
-    } finally {
-      malloc.free(pointer);
     }
   }
 }
 
 class _FfiEngineHandle implements EngineHandle {
-  _FfiEngineHandle({required this.settings});
-
-  final Pointer<Opaque> settings;
-  Pointer<Opaque>? pointer;
-}
-
-class _FfiCapabilitiesHandle implements CapabilitiesHandle {
-  const _FfiCapabilitiesHandle({required this.pointer});
+  _FfiEngineHandle(this.pointer);
 
   final Pointer<Opaque> pointer;
 }
@@ -1033,210 +947,88 @@ class _FfiSessionHandle implements SessionHandle {
   final Pointer<Opaque> pointer;
 }
 
-class _FfiStreamCallback {
-  _FfiStreamCallback({
-    required this.onMessage,
-    required this.onDone,
-    required this.onError,
-    required this.conversation,
-    required this.callback,
-    required this.callbackContext,
-    required this.messageJsonPointer,
-    required this.extraContextPointer,
-  });
-
-  final void Function(Message message) onMessage;
-  final void Function() onDone;
-  final void Function(Object error, StackTrace stackTrace) onError;
-  final Pointer<Opaque> conversation;
-  final NativeCallable<_DartStreamCallbackNative> callback;
-  final Pointer<Opaque> callbackContext;
-  final Pointer<Utf8> messageJsonPointer;
-  final Pointer<Utf8> extraContextPointer;
-  final Completer<void> done = Completer<void>();
-  Object? error;
-  StackTrace? stackTrace;
-  bool isCanceled = false;
-  bool isDone = false;
-}
-
-class _FfiTextStreamCallback {
-  _FfiTextStreamCallback({
-    required this.controller,
-    required this.session,
-    required this.callback,
-    required this.callbackContext,
-  });
-
-  final StreamController<String> controller;
-  final Pointer<Opaque> session;
-  final NativeCallable<_DartStreamCallbackNative> callback;
-  final Pointer<Opaque> callbackContext;
-  final Completer<void> done = Completer<void>();
-  bool isCanceled = false;
-  bool isDone = false;
-}
-
-class _StreamCallbackRegistration {
-  const _StreamCallbackRegistration({
-    required this.function,
-    required this.data,
-    required this.context,
-  });
-
-  final Pointer<NativeFunction<_StreamCallbackPointerNative>> function;
-  final Pointer<Opaque> data;
-  final Pointer<Opaque> context;
-}
-
-void _handleStreamCallback(
-  _FfiStreamCallback streamCallback,
-  Pointer<Utf8> chunk,
-  bool isFinal,
-  Pointer<Utf8> errorMessage,
-) {
-  if (streamCallback.isDone) {
-    if (chunk != nullptr) {
-      _nativeFree(chunk.cast<Void>());
-    }
-    if (errorMessage != nullptr) {
-      _nativeFree(errorMessage.cast<Void>());
-    }
-    return;
-  }
-
-  if (errorMessage != nullptr) {
+Future<void> _runStream(
+  void Function(_StreamPointer callback, Pointer<Void> data) start, {
+  required void Function(String text) onText,
+  void Function(Message end)? onEnd,
+}) async {
+  final done = Completer<void>();
+  Object? failure;
+  StackTrace? failureStack;
+  final callback = NativeCallable<_DartStreamCallbackNative>.listener((
+    Pointer<Utf8> text,
+    bool isFinal,
+    int status,
+    Pointer<Utf8> error,
+    Pointer<Utf8> reason,
+    Pointer<Utf8> stats,
+  ) {
     try {
-      if (!streamCallback.isCanceled) {
-        streamCallback.error = LiteRtLmException(errorMessage.toDartString());
-        streamCallback.stackTrace = StackTrace.current;
+      if (failure != null || done.isCompleted) return;
+      if (status < 0) {
+        throw const LiteRtLmException('Could not copy a native stream chunk.');
       }
-    } finally {
-      if (chunk != nullptr) {
-        _nativeFree(chunk.cast<Void>());
-      }
-      _nativeFree(errorMessage.cast<Void>());
-    }
-    scheduleMicrotask(() => _disposeFfiStream(streamCallback));
-    return;
-  }
-
-  if (chunk != nullptr) {
-    try {
-      if (!streamCallback.isCanceled) {
-        streamCallback.onMessage(Message.fromJsonString(chunk.toDartString()));
-      }
-    } catch (error, stackTrace) {
-      streamCallback.error ??= error;
-      streamCallback.stackTrace ??= stackTrace;
-      streamCallback.isCanceled = true;
-      _conversationCancelProcess(streamCallback.conversation);
-    } finally {
-      _nativeFree(chunk.cast<Void>());
-    }
-  }
-
-  if (isFinal) {
-    scheduleMicrotask(() => _disposeFfiStream(streamCallback));
-  }
-}
-
-void _disposeFfiStream(_FfiStreamCallback streamCallback) {
-  if (streamCallback.isDone) {
-    return;
-  }
-
-  streamCallback.isDone = true;
-  malloc.free(streamCallback.messageJsonPointer);
-  if (streamCallback.extraContextPointer != nullptr) {
-    malloc.free(streamCallback.extraContextPointer);
-  }
-  if (streamCallback.callbackContext != nullptr) {
-    _streamCallbackContextDelete(streamCallback.callbackContext);
-  }
-  streamCallback.callback.close();
-  if (!streamCallback.done.isCompleted) {
-    final error = streamCallback.error;
-    try {
-      if (error == null) {
-        streamCallback.onDone();
-        streamCallback.done.complete();
-      } else {
-        final stackTrace = streamCallback.stackTrace ?? StackTrace.current;
-        streamCallback.onError(error, stackTrace);
-        streamCallback.done.completeError(error, stackTrace);
-      }
-    } catch (callbackError, callbackStackTrace) {
-      streamCallback.done.completeError(callbackError, callbackStackTrace);
-    }
-  }
-}
-
-void _handleTextStreamCallback(
-  _FfiTextStreamCallback streamCallback,
-  Pointer<Utf8> chunk,
-  bool isFinal,
-  Pointer<Utf8> errorMessage,
-) {
-  if (streamCallback.isDone) {
-    if (chunk != nullptr) {
-      _nativeFree(chunk.cast<Void>());
-    }
-    if (errorMessage != nullptr) {
-      _nativeFree(errorMessage.cast<Void>());
-    }
-    return;
-  }
-
-  if (errorMessage != nullptr) {
-    try {
-      if (!streamCallback.isCanceled) {
-        streamCallback.controller.addError(
-          LiteRtLmException(errorMessage.toDartString()),
+      if (status != 0 || error != nullptr) {
+        throw LiteRtLmNativeException(
+          error == nullptr ? 'LiteRT-LM stream failed.' : error.toDartString(),
+          statusCode: status == 0 ? null : LiteRtLmStatusCode.fromValue(status),
         );
       }
-    } finally {
-      if (chunk != nullptr) {
-        _nativeFree(chunk.cast<Void>());
-      }
-      _nativeFree(errorMessage.cast<Void>());
-    }
-    scheduleMicrotask(() => _disposeFfiTextStream(streamCallback));
-    return;
-  }
-
-  if (chunk != nullptr) {
-    try {
-      if (!streamCallback.isCanceled) {
-        streamCallback.controller.add(chunk.toDartString());
+      if (text != nullptr) onText(text.toDartString());
+      if (isFinal && onEnd != null && reason != nullptr) {
+        onEnd(
+          Message.model(
+            finishReason: reason.toDartString(),
+            executorStats: stats == nullptr
+                ? null
+                : ExecutorStats.fromJson(
+                    jsonDecode(stats.toDartString()) as Map<String, Object?>,
+                  ),
+          ),
+        );
       }
     } catch (error, stackTrace) {
-      streamCallback.controller.addError(error, stackTrace);
+      // A Dart callback can fail before the native stream is done. Drain it
+      // before releasing its context, then surface the original failure.
+      failure = error;
+      failureStack = stackTrace;
     } finally {
-      _nativeFree(chunk.cast<Void>());
+      _nativeFree(text.cast<Void>());
+      _nativeFree(error.cast<Void>());
+      _nativeFree(reason.cast<Void>());
+      _nativeFree(stats.cast<Void>());
+      if (isFinal && !done.isCompleted) {
+        if (failure case final error?) {
+          done.completeError(error, failureStack);
+        } else {
+          done.complete();
+        }
+      }
     }
-  }
+  });
 
-  if (isFinal) {
-    scheduleMicrotask(() => _disposeFfiTextStream(streamCallback));
-  }
-}
-
-void _disposeFfiTextStream(_FfiTextStreamCallback streamCallback) {
-  if (streamCallback.isDone) {
-    return;
-  }
-
-  streamCallback.isDone = true;
-  if (!streamCallback.isCanceled && !streamCallback.controller.isClosed) {
-    unawaited(streamCallback.controller.close());
-  }
-  if (streamCallback.callbackContext != nullptr) {
-    _streamCallbackContextDelete(streamCallback.callbackContext);
-  }
-  streamCallback.callback.close();
-  if (!streamCallback.done.isCompleted) {
-    streamCallback.done.complete();
+  Pointer<Void> context = nullptr;
+  try {
+    context = _streamCallbackContextCreate(
+      callback.nativeFunction,
+      Native.addressOf(_streamChunkGetText),
+      Native.addressOf(_streamChunkIsFinal),
+      Native.addressOf(_streamChunkGetError),
+      Native.addressOf(_streamChunkGetStatus),
+      Native.addressOf(_streamChunkGetFinishReason),
+      Native.addressOf(_streamChunkGetExecutorStats),
+      Native.addressOf(_getLastErrorMessage),
+    );
+    if (context == nullptr) {
+      throw const LiteRtLmException(
+        'Could not allocate stream callback context.',
+      );
+    }
+    start(Native.addressOf(_streamChunkCallbackBridge), context);
+    await done.future;
+  } finally {
+    if (context != nullptr) _streamCallbackContextDelete(context);
+    callback.close();
   }
 }
 
@@ -1244,125 +1036,122 @@ const _inputDataTypeText = 0;
 const _inputDataTypeImage = 1;
 const _inputDataTypeAudio = 3;
 
+typedef _GetLastErrorNative = Pointer<Utf8> Function();
+
+@Native<_GetLastErrorNative>(
+  symbol: 'litert_lm_get_last_error_message',
+  assetId: _codeAssetName,
+)
+external Pointer<Utf8> _getLastErrorMessage();
+
+@Native<Int Function(Pointer<Int>, Pointer<Int>, Pointer<Int>)>(
+  symbol: 'litert_lm_get_api_version',
+  assetId: _codeAssetName,
+)
+external int _getApiVersion(
+  Pointer<Int> major,
+  Pointer<Int> minor,
+  Pointer<Int> patch,
+);
+
 typedef _EngineSettingsCreateNative =
-    Pointer<Opaque> Function(
+    Int Function(
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Utf8>,
+      _OutHandle,
     );
-typedef _EngineSettingsSetMaxNumTokensNative =
-    Void Function(Pointer<Opaque>, Int);
-typedef _EngineSettingsSetMaxNumImagesNative =
-    Void Function(Pointer<Opaque>, Int);
-typedef _EngineSettingsSetMaxVisionTokensPerImageNative =
-    Void Function(Pointer<Opaque>, Int);
-typedef _EngineSettingsSetCacheDirNative =
-    Void Function(Pointer<Opaque>, Pointer<Utf8>);
-typedef _EngineSettingsSetLiteRtDispatchLibDirNative =
-    Void Function(Pointer<Opaque>, Pointer<Utf8>);
-typedef _EngineSettingsSetNumThreadsNative =
-    Void Function(Pointer<Opaque>, Int);
-typedef _EngineSettingsSetLoraRankNative = Void Function(Pointer<Opaque>, Int);
-typedef _EngineSettingsSetBoolNative = Void Function(Pointer<Opaque>, Bool);
+typedef _SetIntNative = Int Function(Pointer<Opaque>, Int);
+typedef _SetFloatNative = Int Function(Pointer<Opaque>, Float);
+typedef _SetBoolNative = Int Function(Pointer<Opaque>, Bool);
+typedef _SetStringNative = Int Function(Pointer<Opaque>, Pointer<Utf8>);
+typedef _SetHandleNative = Int Function(Pointer<Opaque>, Pointer<Opaque>);
+typedef _GetBoolNative = Int Function(Pointer<Opaque>, Pointer<Bool>);
+typedef _GetIntNative = Int Function(Pointer<Opaque>, Pointer<Int>);
+typedef _GetSizeNative = Int Function(Pointer<Opaque>, Pointer<Size>);
+typedef _GetDoubleNative = Int Function(Pointer<Opaque>, Pointer<Double>);
+typedef _GetStringNative = Int Function(Pointer<Opaque>, _OutString);
+typedef _GetHandleNative = Int Function(Pointer<Opaque>, _OutHandle);
+typedef _CreateChildNative =
+    Int Function(Pointer<Opaque>, Pointer<Opaque>, _OutHandle);
 typedef _EngineSettingsSetSupportedLoraRanksNative =
     Int Function(Pointer<Opaque>, Pointer<Int>, Size);
-typedef _EngineCreateNative = Pointer<Opaque> Function(Pointer<Opaque>);
-typedef _EngineCreateSessionNative =
-    Pointer<Opaque> Function(Pointer<Opaque>, Pointer<Opaque>);
 typedef _GuardedEngineCreateNative =
     Pointer<Opaque> Function(
-      Pointer<NativeFunction<_EngineCreateNative>>,
+      Pointer<NativeFunction<_GetHandleNative>>,
       Pointer<Opaque>,
       Pointer<Int32>,
     );
-typedef _GuardedEngineCreateSessionNative =
+typedef _GuardedChildCreateNative =
     Pointer<Opaque> Function(
-      Pointer<NativeFunction<_EngineCreateSessionNative>>,
+      Pointer<NativeFunction<_CreateChildNative>>,
       Pointer<Opaque>,
       Pointer<Opaque>,
       Pointer<Int32>,
     );
-typedef _SessionConfigSetSamplerParamsNative =
-    Void Function(Pointer<Opaque>, Pointer<Opaque>);
-typedef _SamplerParamsSetIntNative = Void Function(Pointer<Opaque>, Int);
-typedef _SamplerParamsSetFloatNative = Void Function(Pointer<Opaque>, Float);
-typedef _SessionConfigSetIntNative = Void Function(Pointer<Opaque>, Int);
-typedef _SessionConfigSetBoolNative = Void Function(Pointer<Opaque>, Bool);
-typedef _SessionConfigSetLoraPathNative =
-    Int Function(Pointer<Opaque>, Pointer<Utf8>);
-typedef _ConversationConfigSetSessionConfigNative =
-    Void Function(Pointer<Opaque>, Pointer<Opaque>);
-typedef _ConversationConfigSetJsonNative =
-    Void Function(Pointer<Opaque>, Pointer<Utf8>);
-typedef _ConversationConfigSetBoolNative = Void Function(Pointer<Opaque>, Bool);
 typedef _ConversationConfigSetStreamToolCallsNative =
-    Void Function(Pointer<Opaque>, Bool, Pointer<Utf8>);
-typedef _ConversationCreateNative =
-    Pointer<Opaque> Function(Pointer<Opaque>, Pointer<Opaque>);
-typedef _GuardedConversationCreateNative =
-    Pointer<Opaque> Function(
-      Pointer<NativeFunction<_ConversationCreateNative>>,
-      Pointer<Opaque>,
-      Pointer<Opaque>,
-      Pointer<Int32>,
-    );
+    Int Function(Pointer<Opaque>, Bool, Pointer<Utf8>);
 typedef _InputDataCreateNative =
-    Pointer<Opaque> Function(Int, Pointer<Void>, Size);
+    Int Function(Int, Pointer<Void>, Size, _OutHandle);
 typedef _SessionRunPrefillNative =
     Int Function(Pointer<Opaque>, Pointer<Pointer<Opaque>>, Size);
-typedef _SessionResponsesNative = Pointer<Opaque> Function(Pointer<Opaque>);
 typedef _SessionGenerateContentNative =
-    Pointer<Opaque> Function(Pointer<Opaque>, Pointer<Pointer<Opaque>>, Size);
+    Int Function(Pointer<Opaque>, Pointer<Pointer<Opaque>>, Size, _OutHandle);
 typedef _SessionGenerateContentStreamNative =
     Int Function(
       Pointer<Opaque>,
       Pointer<Pointer<Opaque>>,
       Size,
-      Pointer<NativeFunction<_StreamCallbackPointerNative>>,
-      Pointer<Opaque>,
+      _StreamPointer,
+      Pointer<Void>,
     );
 typedef _ConversationSendMessageNative =
-    Pointer<Opaque> Function(
+    Int Function(
       Pointer<Opaque>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Opaque>,
+      _OutHandle,
     );
-typedef _StreamCallbackPointerNative = Void Function();
 typedef _StreamChunkCallbackNative =
-    Void Function(Pointer<Opaque>, Pointer<Opaque>);
+    Void Function(Pointer<Void>, Pointer<Opaque>);
+typedef _StreamPointer = Pointer<NativeFunction<_StreamChunkCallbackNative>>;
 typedef _DartStreamCallbackNative =
-    Void Function(Pointer<Utf8>, Bool, Pointer<Utf8>);
-typedef _StreamChunkGetStringNative = Pointer<Utf8> Function(Pointer<Opaque>);
-typedef _StreamChunkIsFinalNative = Bool Function(Pointer<Opaque>);
+    Void Function(
+      Pointer<Utf8>,
+      Bool,
+      Int,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+      Pointer<Utf8>,
+    );
 typedef _ConversationSendMessageStreamNative =
     Int Function(
       Pointer<Opaque>,
       Pointer<Utf8>,
       Pointer<Utf8>,
       Pointer<Opaque>,
-      Pointer<NativeFunction<_StreamCallbackPointerNative>>,
-      Pointer<Opaque>,
+      _StreamPointer,
+      Pointer<Void>,
     );
 typedef _ConversationRenderMessageToStringNative =
-    Pointer<Utf8> Function(Pointer<Opaque>, Pointer<Utf8>);
-typedef _ConversationRenderPrefaceToStringNative =
-    Pointer<Utf8> Function(Pointer<Opaque>);
-typedef _BenchmarkInfoGetValueNative = Double Function(Pointer<Opaque>);
-typedef _BenchmarkInfoGetCountNative = Int Function(Pointer<Opaque>);
-typedef _BenchmarkInfoGetValueAtNative = Double Function(Pointer<Opaque>, Int);
-typedef _BenchmarkInfoGetCountAtNative = Int Function(Pointer<Opaque>, Int);
+    Int Function(Pointer<Opaque>, Pointer<Utf8>, _OutString);
+typedef _BenchmarkInfoGetValueAtNative =
+    Int Function(Pointer<Opaque>, Size, Pointer<Double>);
+typedef _BenchmarkInfoGetCountAtNative =
+    Int Function(Pointer<Opaque>, Size, Pointer<Size>);
 
 @Native<_EngineSettingsCreateNative>(
   symbol: 'litert_lm_engine_settings_create',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _engineSettingsCreate(
+external int _engineSettingsCreate(
   Pointer<Utf8> modelPath,
   Pointer<Utf8> backend,
   Pointer<Utf8> visionBackend,
   Pointer<Utf8> audioBackend,
+  _OutHandle out,
 );
 
 @Native<Void Function(Pointer<Opaque>)>(
@@ -1371,110 +1160,140 @@ external Pointer<Opaque> _engineSettingsCreate(
 )
 external void _engineSettingsDelete(Pointer<Opaque> settings);
 
-@Native<_EngineSettingsSetMaxNumTokensNative>(
+@Native<_SetIntNative>(
   symbol: 'litert_lm_engine_settings_set_max_num_tokens',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetMaxNumTokens(
+external int _engineSettingsSetMaxNumTokens(
   Pointer<Opaque> settings,
   int maxNumTokens,
 );
 
-@Native<_EngineSettingsSetMaxNumImagesNative>(
+@Native<_SetIntNative>(
   symbol: 'litert_lm_engine_settings_set_max_num_images',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetMaxNumImages(
+external int _engineSettingsSetMaxNumImages(
   Pointer<Opaque> settings,
   int maxNumImages,
 );
 
-@Native<_EngineSettingsSetMaxVisionTokensPerImageNative>(
+@Native<_SetIntNative>(
   symbol: 'litert_lm_engine_settings_set_max_vision_tokens_per_image',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetMaxVisionTokensPerImage(
+external int _engineSettingsSetMaxVisionTokensPerImage(
   Pointer<Opaque> settings,
   int maxVisionTokensPerImage,
 );
 
-@Native<_EngineSettingsSetCacheDirNative>(
+@Native<_SetStringNative>(
   symbol: 'litert_lm_engine_settings_set_cache_dir',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetCacheDir(
+external int _engineSettingsSetCacheDir(
   Pointer<Opaque> settings,
   Pointer<Utf8> cacheDir,
 );
 
-@Native<_EngineSettingsSetLiteRtDispatchLibDirNative>(
+@Native<_SetStringNative>(
   symbol: 'litert_lm_engine_settings_set_litert_dispatch_lib_dir',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetLiteRtDispatchLibDir(
+external int _engineSettingsSetLiteRtDispatchLibDir(
   Pointer<Opaque> settings,
   Pointer<Utf8> libDir,
 );
 
-@Native<_EngineSettingsSetNumThreadsNative>(
+@Native<_SetIntNative>(
   symbol: 'litert_lm_engine_settings_set_num_threads',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetNumThreads(
+external int _engineSettingsSetNumThreads(
   Pointer<Opaque> settings,
   int numThreads,
 );
 
-@Native<_EngineSettingsSetNumThreadsNative>(
+@Native<_SetIntNative>(
   symbol: 'litert_lm_engine_settings_set_audio_num_threads',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetAudioNumThreads(
+external int _engineSettingsSetAudioNumThreads(
   Pointer<Opaque> settings,
   int numThreads,
 );
 
-@Native<Void Function(Pointer<Opaque>)>(
+@Native<Int Function(Pointer<Opaque>)>(
   symbol: 'litert_lm_engine_settings_enable_benchmark',
   assetId: _codeAssetName,
 )
-external void _engineSettingsEnableBenchmark(Pointer<Opaque> settings);
+external int _engineSettingsEnableBenchmark(Pointer<Opaque> settings);
 
-@Native<_EngineSettingsSetMaxNumTokensNative>(
+@Native<_SetIntNative>(
   symbol: 'litert_lm_engine_settings_set_num_prefill_tokens',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetNumPrefillTokens(
+external int _engineSettingsSetNumPrefillTokens(
   Pointer<Opaque> settings,
   int numPrefillTokens,
 );
 
-@Native<_EngineSettingsSetMaxNumTokensNative>(
+@Native<_SetIntNative>(
   symbol: 'litert_lm_engine_settings_set_num_decode_tokens',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetNumDecodeTokens(
+external int _engineSettingsSetNumDecodeTokens(
   Pointer<Opaque> settings,
   int numDecodeTokens,
 );
 
-@Native<_EngineSettingsSetBoolNative>(
-  symbol: 'litert_lm_engine_settings_set_enable_speculative_decoding',
+@Native<Int Function(_OutHandle)>(
+  symbol: 'litert_lm_speculative_decoding_config_create',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetEnableSpeculativeDecoding(
+external int _speculationCreate(_OutHandle out);
+
+@Native<Void Function(Pointer<Opaque>)>(
+  symbol: 'litert_lm_speculative_decoding_config_delete',
+  assetId: _codeAssetName,
+)
+external void _speculationDelete(Pointer<Opaque> spec);
+
+@Native<_SetIntNative>(
+  symbol: 'litert_lm_speculative_decoding_config_set_mode',
+  assetId: _codeAssetName,
+)
+external int _speculationSetMode(Pointer<Opaque> spec, int mode);
+
+@Native<_SetFloatNative>(
+  symbol: 'litert_lm_speculative_decoding_config_set_lenience',
+  assetId: _codeAssetName,
+)
+external int _speculationSetLenience(Pointer<Opaque> spec, double lenience);
+
+@Native<_SetHandleNative>(
+  symbol: 'litert_lm_engine_settings_set_speculative_decoding_config',
+  assetId: _codeAssetName,
+)
+external int _engineSettingsSetSpeculation(
   Pointer<Opaque> settings,
-  bool enableSpeculativeDecoding,
+  Pointer<Opaque> spec,
 );
 
-@Native<_EngineSettingsSetLoraRankNative>(
+@Native<_SetHandleNative>(
+  symbol: 'litert_lm_session_config_set_speculative_decoding_config',
+  assetId: _codeAssetName,
+)
+external int _sessionConfigSetSpeculation(
+  Pointer<Opaque> config,
+  Pointer<Opaque> spec,
+);
+
+@Native<_SetIntNative>(
   symbol: 'litert_lm_engine_settings_set_lora_rank',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetLoraRank(
-  Pointer<Opaque> settings,
-  int loraRank,
-);
+external int _engineSettingsSetLoraRank(Pointer<Opaque> settings, int loraRank);
 
 @Native<_EngineSettingsSetSupportedLoraRanksNative>(
   symbol: 'litert_lm_engine_settings_set_supported_lora_ranks',
@@ -1486,11 +1305,11 @@ external int _engineSettingsSetSupportedLoraRanks(
   int numRanks,
 );
 
-@Native<_EngineSettingsSetLoraRankNative>(
+@Native<_SetIntNative>(
   symbol: 'litert_lm_engine_settings_set_audio_lora_rank',
   assetId: _codeAssetName,
 )
-external void _engineSettingsSetAudioLoraRank(
+external int _engineSettingsSetAudioLoraRank(
   Pointer<Opaque> settings,
   int loraRank,
 );
@@ -1505,53 +1324,54 @@ external int _engineSettingsSetSupportedAudioLoraRanks(
   int numRanks,
 );
 
-@Native<_EngineCreateNative>(
+@Native<_GetHandleNative>(
   symbol: 'litert_lm_engine_create',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _engineCreate(Pointer<Opaque> settings);
+external int _engineCreate(Pointer<Opaque> settings, _OutHandle out);
 
 @Native<_GuardedEngineCreateNative>(
   symbol: 'litertlm_engine_create_guarded',
   assetId: _nativeFfiSupportAssetName,
 )
 external Pointer<Opaque> _guardedEngineCreate(
-  Pointer<NativeFunction<_EngineCreateNative>> create,
+  Pointer<NativeFunction<_GetHandleNative>> create,
   Pointer<Opaque> settings,
   Pointer<Int32> status,
 );
 
-@Native<_EngineCreateSessionNative>(
+@Native<_CreateChildNative>(
   symbol: 'litert_lm_engine_create_session',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _engineCreateSession(
+external int _engineCreateSession(
   Pointer<Opaque> engine,
   Pointer<Opaque> sessionConfig,
+  _OutHandle out,
 );
 
-@Native<_GuardedEngineCreateSessionNative>(
+@Native<_GuardedChildCreateNative>(
   symbol: 'litertlm_engine_create_session_guarded',
   assetId: _nativeFfiSupportAssetName,
 )
 external Pointer<Opaque> _guardedEngineCreateSession(
-  Pointer<NativeFunction<_EngineCreateSessionNative>> create,
+  Pointer<NativeFunction<_CreateChildNative>> create,
   Pointer<Opaque> engine,
   Pointer<Opaque> sessionConfig,
   Pointer<Int32> status,
 );
 
-@Native<Pointer<Opaque> Function()>(
+@Native<Int Function(_OutHandle)>(
   symbol: 'litert_lm_session_config_create',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _sessionConfigCreate();
+external int _sessionConfigCreate(_OutHandle out);
 
-@Native<Pointer<Opaque> Function(Int)>(
+@Native<Int Function(Int, _OutHandle)>(
   symbol: 'litert_lm_sampler_params_create',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _samplerParamsCreate(int type);
+external int _samplerParamsCreate(int type, _OutHandle out);
 
 @Native<Void Function(Pointer<Opaque>)>(
   symbol: 'litert_lm_sampler_params_delete',
@@ -1559,61 +1379,61 @@ external Pointer<Opaque> _samplerParamsCreate(int type);
 )
 external void _samplerParamsDelete(Pointer<Opaque> params);
 
-@Native<_SamplerParamsSetIntNative>(
+@Native<Int Function(Pointer<Opaque>, Int32)>(
   symbol: 'litert_lm_sampler_params_set_top_k',
   assetId: _codeAssetName,
 )
-external void _samplerParamsSetTopK(Pointer<Opaque> params, int topK);
+external int _samplerParamsSetTopK(Pointer<Opaque> params, int topK);
 
-@Native<_SamplerParamsSetFloatNative>(
+@Native<_SetFloatNative>(
   symbol: 'litert_lm_sampler_params_set_top_p',
   assetId: _codeAssetName,
 )
-external void _samplerParamsSetTopP(Pointer<Opaque> params, double topP);
+external int _samplerParamsSetTopP(Pointer<Opaque> params, double topP);
 
-@Native<_SamplerParamsSetFloatNative>(
+@Native<_SetFloatNative>(
   symbol: 'litert_lm_sampler_params_set_temperature',
   assetId: _codeAssetName,
 )
-external void _samplerParamsSetTemperature(
+external int _samplerParamsSetTemperature(
   Pointer<Opaque> params,
   double temperature,
 );
 
-@Native<_SamplerParamsSetIntNative>(
+@Native<Int Function(Pointer<Opaque>, Int32)>(
   symbol: 'litert_lm_sampler_params_set_seed',
   assetId: _codeAssetName,
 )
-external void _samplerParamsSetSeed(Pointer<Opaque> params, int seed);
+external int _samplerParamsSetSeed(Pointer<Opaque> params, int seed);
 
-@Native<_SessionConfigSetSamplerParamsNative>(
+@Native<_SetHandleNative>(
   symbol: 'litert_lm_session_config_set_sampler_params',
   assetId: _codeAssetName,
 )
-external void _sessionConfigSetSamplerParams(
+external int _sessionConfigSetSamplerParams(
   Pointer<Opaque> config,
   Pointer<Opaque> samplerParams,
 );
 
-@Native<_SessionConfigSetIntNative>(
+@Native<_SetIntNative>(
   symbol: 'litert_lm_session_config_set_max_output_tokens',
   assetId: _codeAssetName,
 )
-external void _sessionConfigSetMaxOutputTokens(
+external int _sessionConfigSetMaxOutputTokens(
   Pointer<Opaque> config,
   int maxOutputTokens,
 );
 
-@Native<_SessionConfigSetBoolNative>(
+@Native<_SetBoolNative>(
   symbol: 'litert_lm_session_config_set_apply_prompt_template',
   assetId: _codeAssetName,
 )
-external void _sessionConfigSetApplyPromptTemplate(
+external int _sessionConfigSetApplyPromptTemplate(
   Pointer<Opaque> config,
   bool applyPromptTemplate,
 );
 
-@Native<_SessionConfigSetLoraPathNative>(
+@Native<_SetStringNative>(
   symbol: 'litert_lm_session_config_set_lora_path',
   assetId: _codeAssetName,
 )
@@ -1622,7 +1442,7 @@ external int _sessionConfigSetLoraPath(
   Pointer<Utf8> loraPath,
 );
 
-@Native<_SessionConfigSetLoraPathNative>(
+@Native<_SetStringNative>(
   symbol: 'litert_lm_session_config_set_audio_lora_path',
   assetId: _codeAssetName,
 )
@@ -1637,72 +1457,90 @@ external int _sessionConfigSetAudioLoraPath(
 )
 external void _sessionConfigDelete(Pointer<Opaque> config);
 
-@Native<Pointer<Opaque> Function()>(
+@Native<Int Function(_OutHandle)>(
   symbol: 'litert_lm_conversation_config_create',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _conversationConfigCreate();
+external int _conversationConfigCreate(_OutHandle out);
 
-@Native<_ConversationConfigSetSessionConfigNative>(
+@Native<_SetHandleNative>(
   symbol: 'litert_lm_conversation_config_set_session_config',
   assetId: _codeAssetName,
 )
-external void _conversationConfigSetSessionConfig(
+external int _conversationConfigSetSessionConfig(
   Pointer<Opaque> config,
   Pointer<Opaque> sessionConfig,
 );
 
-@Native<_ConversationConfigSetJsonNative>(
+@Native<_SetStringNative>(
   symbol: 'litert_lm_conversation_config_set_system_message',
   assetId: _codeAssetName,
 )
-external void _conversationConfigSetSystemMessage(
+external int _conversationConfigSetSystemMessage(
   Pointer<Opaque> config,
   Pointer<Utf8> systemMessageJson,
 );
 
-@Native<_ConversationConfigSetJsonNative>(
+@Native<_SetStringNative>(
   symbol: 'litert_lm_conversation_config_set_messages',
   assetId: _codeAssetName,
 )
-external void _conversationConfigSetMessages(
+external int _conversationConfigSetMessages(
   Pointer<Opaque> config,
   Pointer<Utf8> messagesJson,
 );
 
-@Native<_ConversationConfigSetJsonNative>(
+@Native<_SetStringNative>(
   symbol: 'litert_lm_conversation_config_set_tools',
   assetId: _codeAssetName,
 )
-external void _conversationConfigSetTools(
+external int _conversationConfigSetTools(
   Pointer<Opaque> config,
   Pointer<Utf8> toolsJson,
 );
 
-@Native<_ConversationConfigSetJsonNative>(
+@Native<_SetStringNative>(
   symbol: 'litert_lm_conversation_config_set_extra_context',
   assetId: _codeAssetName,
 )
-external void _conversationConfigSetExtraContext(
+external int _conversationConfigSetExtraContext(
   Pointer<Opaque> config,
   Pointer<Utf8> extraContextJson,
 );
 
-@Native<_ConversationConfigSetBoolNative>(
+@Native<_SetStringNative>(
+  symbol: 'litert_lm_conversation_config_set_prompt_template',
+  assetId: _codeAssetName,
+)
+external int _conversationConfigSetPromptTemplate(
+  Pointer<Opaque> config,
+  Pointer<Utf8> template,
+);
+
+@Native<_SetIntNative>(
+  symbol: 'litert_lm_conversation_config_set_constraint_provider',
+  assetId: _codeAssetName,
+)
+external int _conversationConfigSetConstraintProvider(
+  Pointer<Opaque> config,
+  int provider,
+);
+
+@Native<_SetBoolNative>(
   symbol: 'litert_lm_conversation_config_set_enable_constrained_decoding',
   assetId: _codeAssetName,
 )
-external void _conversationConfigSetEnableConstrainedDecoding(
+external int _conversationConfigSetEnableConstrainedDecoding(
   Pointer<Opaque> config,
   bool enableConstrainedDecoding,
 );
 
-@Native<_ConversationConfigSetBoolNative>(
+@Native<_SetBoolNative>(
   symbol:
       'litert_lm_conversation_config_set_filter_channel_content_from_kv_cache',
   assetId: _codeAssetName,
 )
-external void _conversationConfigSetFilterChannelContentFromKvCache(
+external int _conversationConfigSetFilterChannelContentFromKvCache(
   Pointer<Opaque> config,
   bool filterChannelContentFromKvCache,
 );
@@ -1711,7 +1549,7 @@ external void _conversationConfigSetFilterChannelContentFromKvCache(
   symbol: 'litert_lm_conversation_config_set_stream_tool_calls',
   assetId: _codeAssetName,
 )
-external void _conversationConfigSetStreamToolCalls(
+external int _conversationConfigSetStreamToolCalls(
   Pointer<Opaque> config,
   bool streamToolCalls,
   Pointer<Utf8> channelName,
@@ -1723,26 +1561,45 @@ external void _conversationConfigSetStreamToolCalls(
 )
 external void _conversationConfigDelete(Pointer<Opaque> config);
 
-@Native<Pointer<Opaque> Function()>(
+@Native<Int Function(_OutHandle)>(
   symbol: 'litert_lm_conversation_optional_args_create',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _conversationOptionalArgsCreate();
+external int _conversationOptionalArgsCreate(_OutHandle out);
 
-@Native<Void Function(Pointer<Opaque>, Int)>(
+@Native<_SetStringNative>(
+  symbol: 'litert_lm_conversation_optional_args_set_tool_choice',
+  assetId: _codeAssetName,
+)
+external int _conversationOptionalArgsSetToolChoice(
+  Pointer<Opaque> args,
+  Pointer<Utf8> json,
+);
+
+@Native<Int Function(Pointer<Opaque>, Int, Pointer<Utf8>)>(
+  symbol: 'litert_lm_conversation_optional_args_set_constraint',
+  assetId: _codeAssetName,
+)
+external int _conversationOptionalArgsSetConstraint(
+  Pointer<Opaque> args,
+  int type,
+  Pointer<Utf8> constraint,
+);
+
+@Native<_SetIntNative>(
   symbol: 'litert_lm_conversation_optional_args_set_visual_token_budget',
   assetId: _codeAssetName,
 )
-external void _conversationOptionalArgsSetVisualTokenBudget(
+external int _conversationOptionalArgsSetVisualTokenBudget(
   Pointer<Opaque> optionalArgs,
   int visualTokenBudget,
 );
 
-@Native<Void Function(Pointer<Opaque>, Int)>(
+@Native<_SetIntNative>(
   symbol: 'litert_lm_conversation_optional_args_set_max_output_tokens',
   assetId: _codeAssetName,
 )
-external void _conversationOptionalArgsSetMaxOutputTokens(
+external int _conversationOptionalArgsSetMaxOutputTokens(
   Pointer<Opaque> optionalArgs,
   int maxOutputTokens,
 );
@@ -1753,25 +1610,38 @@ external void _conversationOptionalArgsSetMaxOutputTokens(
 )
 external void _conversationOptionalArgsDelete(Pointer<Opaque> optionalArgs);
 
-@Native<_ConversationCreateNative>(
+@Native<_CreateChildNative>(
   symbol: 'litert_lm_conversation_create',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _conversationCreate(
+external int _conversationCreate(
   Pointer<Opaque> engine,
   Pointer<Opaque> config,
+  _OutHandle out,
 );
 
-@Native<_GuardedConversationCreateNative>(
+@Native<_GuardedChildCreateNative>(
   symbol: 'litertlm_conversation_create_guarded',
   assetId: _nativeFfiSupportAssetName,
 )
 external Pointer<Opaque> _guardedConversationCreate(
-  Pointer<NativeFunction<_ConversationCreateNative>> create,
+  Pointer<NativeFunction<_CreateChildNative>> create,
   Pointer<Opaque> engine,
   Pointer<Opaque> config,
   Pointer<Int32> status,
 );
+
+@Native<_GetHandleNative>(
+  symbol: 'litert_lm_conversation_clone',
+  assetId: _codeAssetName,
+)
+external int _conversationClone(Pointer<Opaque> conversation, _OutHandle out);
+
+@Native<_GetHandleNative>(
+  symbol: 'litert_lm_session_clone',
+  assetId: _codeAssetName,
+)
+external int _sessionClone(Pointer<Opaque> session, _OutHandle out);
 
 @Native<Void Function(Pointer<Opaque>)>(
   symbol: 'litert_lm_session_delete',
@@ -1779,20 +1649,21 @@ external Pointer<Opaque> _guardedConversationCreate(
 )
 external void _sessionDelete(Pointer<Opaque> session);
 
-@Native<Void Function(Pointer<Opaque>)>(
+@Native<Int Function(Pointer<Opaque>)>(
   symbol: 'litert_lm_session_cancel_process',
   assetId: _codeAssetName,
 )
-external void _sessionCancelProcess(Pointer<Opaque> session);
+external int _sessionCancelProcess(Pointer<Opaque> session);
 
 @Native<_InputDataCreateNative>(
   symbol: 'litert_lm_input_data_create',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _inputDataCreate(
+external int _inputDataCreate(
   int type,
   Pointer<Void> data,
   int size,
+  _OutHandle out,
 );
 
 @Native<Void Function(Pointer<Opaque>)>(
@@ -1811,20 +1682,21 @@ external int _sessionRunPrefill(
   int numInputs,
 );
 
-@Native<_SessionResponsesNative>(
+@Native<_GetHandleNative>(
   symbol: 'litert_lm_session_run_decode',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _sessionRunDecode(Pointer<Opaque> session);
+external int _sessionRunDecode(Pointer<Opaque> session, _OutHandle out);
 
 @Native<_SessionGenerateContentNative>(
   symbol: 'litert_lm_session_generate_content',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _sessionGenerateContent(
+external int _sessionGenerateContent(
   Pointer<Opaque> session,
   Pointer<Pointer<Opaque>> inputs,
   int numInputs,
+  _OutHandle out,
 );
 
 @Native<_SessionGenerateContentStreamNative>(
@@ -1835,8 +1707,8 @@ external int _sessionGenerateContentStream(
   Pointer<Opaque> session,
   Pointer<Pointer<Opaque>> inputs,
   int numInputs,
-  Pointer<NativeFunction<_StreamCallbackPointerNative>> callback,
-  Pointer<Opaque> callbackData,
+  _StreamPointer callback,
+  Pointer<Void> callbackData,
 );
 
 @Native<Void Function(Pointer<Opaque>)>(
@@ -1845,30 +1717,35 @@ external int _sessionGenerateContentStream(
 )
 external void _responsesDelete(Pointer<Opaque> responses);
 
-@Native<Int Function(Pointer<Opaque>)>(
+@Native<_GetSizeNative>(
   symbol: 'litert_lm_responses_get_num_candidates',
   assetId: _codeAssetName,
 )
-external int _responsesGetNumCandidates(Pointer<Opaque> responses);
+external int _responsesGetNumCandidates(
+  Pointer<Opaque> responses,
+  Pointer<Size> out,
+);
 
-@Native<Pointer<Utf8> Function(Pointer<Opaque>, Int)>(
+@Native<Int Function(Pointer<Opaque>, Size, _OutString)>(
   symbol: 'litert_lm_responses_get_response_text_at',
   assetId: _codeAssetName,
 )
-external Pointer<Utf8> _responsesGetResponseTextAt(
+external int _responsesGetResponseTextAt(
   Pointer<Opaque> responses,
   int index,
+  _OutString out,
 );
 
 @Native<_ConversationSendMessageNative>(
   symbol: 'litert_lm_conversation_send_message',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _conversationSendMessage(
+external int _conversationSendMessage(
   Pointer<Opaque> conversation,
   Pointer<Utf8> messageJson,
   Pointer<Utf8> extraContext,
   Pointer<Opaque> optionalArgs,
+  _OutHandle out,
 );
 
 @Native<_ConversationSendMessageStreamNative>(
@@ -1880,97 +1757,98 @@ external int _conversationSendMessageStream(
   Pointer<Utf8> messageJson,
   Pointer<Utf8> extraContext,
   Pointer<Opaque> optionalArgs,
-  Pointer<NativeFunction<_StreamCallbackPointerNative>> callback,
-  Pointer<Opaque> callbackData,
+  _StreamPointer callback,
+  Pointer<Void> callbackData,
 );
 
-_StreamCallbackRegistration _createStreamCallbackRegistration(
-  NativeCallable<_DartStreamCallbackNative> callback,
-) {
-  final context = _streamCallbackContextCreate(
-    callback.nativeFunction,
-    Native.addressOf<NativeFunction<_StreamChunkGetStringNative>>(
-      _streamChunkGetText,
-    ),
-    Native.addressOf<NativeFunction<_StreamChunkIsFinalNative>>(
-      _streamChunkIsFinal,
-    ),
-    Native.addressOf<NativeFunction<_StreamChunkGetStringNative>>(
-      _streamChunkGetError,
-    ),
-  );
-  if (context == nullptr) {
-    callback.close();
-    throw const LiteRtLmException(
-      'Could not create LiteRT-LM stream callback context.',
-    );
-  }
-  return _StreamCallbackRegistration(
-    function: Native.addressOf<NativeFunction<_StreamChunkCallbackNative>>(
-      _streamChunkCallbackBridge,
-    ).cast(),
-    data: context,
-    context: context,
-  );
-}
-
-@Native<Pointer<Utf8> Function(Pointer<Opaque>)>(
+@Native<_GetStringNative>(
   symbol: 'litert_lm_stream_chunk_get_text',
   assetId: _codeAssetName,
 )
-external Pointer<Utf8> _streamChunkGetText(Pointer<Opaque> chunk);
+external int _streamChunkGetText(Pointer<Opaque> chunk, _OutString out);
 
-@Native<Bool Function(Pointer<Opaque>)>(
+@Native<_GetBoolNative>(
   symbol: 'litert_lm_stream_chunk_is_final',
   assetId: _codeAssetName,
 )
-external bool _streamChunkIsFinal(Pointer<Opaque> chunk);
+external int _streamChunkIsFinal(Pointer<Opaque> chunk, Pointer<Bool> out);
 
-@Native<Pointer<Utf8> Function(Pointer<Opaque>)>(
+@Native<_GetStringNative>(
   symbol: 'litert_lm_stream_chunk_get_error',
   assetId: _codeAssetName,
 )
-external Pointer<Utf8> _streamChunkGetError(Pointer<Opaque> chunk);
+external int _streamChunkGetError(Pointer<Opaque> chunk, _OutString out);
+
+@Native<_GetIntNative>(
+  symbol: 'litert_lm_stream_chunk_get_status_code',
+  assetId: _codeAssetName,
+)
+external int _streamChunkGetStatus(Pointer<Opaque> chunk, Pointer<Int> out);
+
+@Native<_GetStringNative>(
+  symbol: 'litert_lm_stream_chunk_get_finish_reason',
+  assetId: _codeAssetName,
+)
+external int _streamChunkGetFinishReason(Pointer<Opaque> chunk, _OutString out);
+
+@Native<_GetStringNative>(
+  symbol: 'litert_lm_stream_chunk_get_executor_stats_json',
+  assetId: _codeAssetName,
+)
+external int _streamChunkGetExecutorStats(
+  Pointer<Opaque> chunk,
+  _OutString out,
+);
 
 @Native<
-  Pointer<Opaque> Function(
+  Pointer<Void> Function(
     Pointer<NativeFunction<_DartStreamCallbackNative>>,
-    Pointer<NativeFunction<_StreamChunkGetStringNative>>,
-    Pointer<NativeFunction<_StreamChunkIsFinalNative>>,
-    Pointer<NativeFunction<_StreamChunkGetStringNative>>,
+    Pointer<NativeFunction<_GetStringNative>>,
+    Pointer<NativeFunction<_GetBoolNative>>,
+    Pointer<NativeFunction<_GetStringNative>>,
+    Pointer<NativeFunction<_GetIntNative>>,
+    Pointer<NativeFunction<_GetStringNative>>,
+    Pointer<NativeFunction<_GetStringNative>>,
+    Pointer<NativeFunction<_GetLastErrorNative>>,
   )
 >(
   symbol: 'litertlm_stream_callback_context_create',
   assetId: _nativeFfiSupportAssetName,
 )
-external Pointer<Opaque> _streamCallbackContextCreate(
+external Pointer<Void> _streamCallbackContextCreate(
   Pointer<NativeFunction<_DartStreamCallbackNative>> callback,
-  Pointer<NativeFunction<_StreamChunkGetStringNative>> getText,
-  Pointer<NativeFunction<_StreamChunkIsFinalNative>> isFinal,
-  Pointer<NativeFunction<_StreamChunkGetStringNative>> getError,
+  Pointer<NativeFunction<_GetStringNative>> getText,
+  Pointer<NativeFunction<_GetBoolNative>> isFinal,
+  Pointer<NativeFunction<_GetStringNative>> getError,
+  Pointer<NativeFunction<_GetIntNative>> getStatus,
+  Pointer<NativeFunction<_GetStringNative>> getReason,
+  Pointer<NativeFunction<_GetStringNative>> getStats,
+  Pointer<NativeFunction<_GetLastErrorNative>> lastError,
 );
 
-@Native<Void Function(Pointer<Opaque>)>(
+@Native<Void Function(Pointer<Void>)>(
   symbol: 'litertlm_stream_callback_context_delete',
   assetId: _nativeFfiSupportAssetName,
 )
-external void _streamCallbackContextDelete(Pointer<Opaque> context);
+external void _streamCallbackContextDelete(Pointer<Void> context);
 
 @Native<_ConversationRenderMessageToStringNative>(
   symbol: 'litert_lm_conversation_render_message_to_string',
   assetId: _codeAssetName,
 )
-external Pointer<Utf8> _conversationRenderMessageToString(
+external int _conversationRenderMessageToString(
   Pointer<Opaque> conversation,
   Pointer<Utf8> messageJson,
+  _OutString out,
 );
 
-@Native<_ConversationRenderPrefaceToStringNative>(
+@Native<_GetStringNative>(
   symbol: 'litert_lm_conversation_render_preface_to_string',
   assetId: _codeAssetName,
 )
-external Pointer<Utf8> _conversationRenderPrefaceToString(
+external int _conversationRenderPrefaceToString(
   Pointer<Opaque> conversation,
+  _OutString out,
 );
 
 @Native<_StreamChunkCallbackNative>(
@@ -1978,7 +1856,7 @@ external Pointer<Utf8> _conversationRenderPrefaceToString(
   assetId: _nativeFfiSupportAssetName,
 )
 external void _streamChunkCallbackBridge(
-  Pointer<Opaque> callbackData,
+  Pointer<Void> callbackData,
   Pointer<Opaque> chunk,
 );
 
@@ -1988,24 +1866,28 @@ external void _streamChunkCallbackBridge(
 )
 external void _nativeFree(Pointer<Void> pointer);
 
-@Native<Void Function(Pointer<Opaque>)>(
+@Native<Int Function(Pointer<Opaque>)>(
   symbol: 'litert_lm_conversation_cancel_process',
   assetId: _codeAssetName,
 )
-external void _conversationCancelProcess(Pointer<Opaque> conversation);
+external int _conversationCancelProcess(Pointer<Opaque> conversation);
 
-@Native<Int Function(Pointer<Opaque>)>(
+@Native<_GetSizeNative>(
   symbol: 'litert_lm_conversation_get_token_count',
   assetId: _codeAssetName,
 )
-external int _conversationGetTokenCount(Pointer<Opaque> conversation);
+external int _conversationGetTokenCount(
+  Pointer<Opaque> conversation,
+  Pointer<Size> out,
+);
 
-@Native<Pointer<Opaque> Function(Pointer<Opaque>)>(
+@Native<_GetHandleNative>(
   symbol: 'litert_lm_conversation_get_benchmark_info',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _conversationGetBenchmarkInfo(
+external int _conversationGetBenchmarkInfo(
   Pointer<Opaque> conversation,
+  _OutHandle out,
 );
 
 @Native<Void Function(Pointer<Opaque>)>(
@@ -2014,33 +1896,59 @@ external Pointer<Opaque> _conversationGetBenchmarkInfo(
 )
 external void _benchmarkInfoDelete(Pointer<Opaque> benchmarkInfo);
 
-@Native<_BenchmarkInfoGetValueNative>(
+@Native<_GetIntNative>(
+  symbol: 'litert_lm_benchmark_info_get_max_num_tokens',
+  assetId: _codeAssetName,
+)
+external int _benchmarkInfoGetMaxNumTokens(
+  Pointer<Opaque> info,
+  Pointer<Int> out,
+);
+
+@Native<_GetDoubleNative>(
+  symbol: 'litert_lm_benchmark_info_get_init_to_first_token_time_in_second',
+  assetId: _codeAssetName,
+)
+external int _benchmarkInfoGetInitToFirstToken(
+  Pointer<Opaque> info,
+  Pointer<Double> out,
+);
+
+@Native<_GetDoubleNative>(
   symbol: 'litert_lm_benchmark_info_get_time_to_first_token',
   assetId: _codeAssetName,
 )
-external double _benchmarkInfoGetTimeToFirstToken(
+external int _benchmarkInfoGetTimeToFirstToken(
   Pointer<Opaque> benchmarkInfo,
+  Pointer<Double> out,
 );
 
-@Native<_BenchmarkInfoGetValueNative>(
+@Native<_GetDoubleNative>(
   symbol: 'litert_lm_benchmark_info_get_total_init_time_in_second',
   assetId: _codeAssetName,
 )
-external double _benchmarkInfoGetTotalInitTimeInSecond(
+external int _benchmarkInfoGetTotalInitTimeInSecond(
   Pointer<Opaque> benchmarkInfo,
+  Pointer<Double> out,
 );
 
-@Native<_BenchmarkInfoGetCountNative>(
+@Native<_GetSizeNative>(
   symbol: 'litert_lm_benchmark_info_get_num_prefill_turns',
   assetId: _codeAssetName,
 )
-external int _benchmarkInfoGetNumPrefillTurns(Pointer<Opaque> benchmarkInfo);
+external int _benchmarkInfoGetNumPrefillTurns(
+  Pointer<Opaque> benchmarkInfo,
+  Pointer<Size> out,
+);
 
-@Native<_BenchmarkInfoGetCountNative>(
+@Native<_GetSizeNative>(
   symbol: 'litert_lm_benchmark_info_get_num_decode_turns',
   assetId: _codeAssetName,
 )
-external int _benchmarkInfoGetNumDecodeTurns(Pointer<Opaque> benchmarkInfo);
+external int _benchmarkInfoGetNumDecodeTurns(
+  Pointer<Opaque> benchmarkInfo,
+  Pointer<Size> out,
+);
 
 @Native<_BenchmarkInfoGetCountAtNative>(
   symbol: 'litert_lm_benchmark_info_get_prefill_token_count_at',
@@ -2049,6 +1957,7 @@ external int _benchmarkInfoGetNumDecodeTurns(Pointer<Opaque> benchmarkInfo);
 external int _benchmarkInfoGetPrefillTokenCountAt(
   Pointer<Opaque> benchmarkInfo,
   int index,
+  Pointer<Size> out,
 );
 
 @Native<_BenchmarkInfoGetCountAtNative>(
@@ -2058,24 +1967,27 @@ external int _benchmarkInfoGetPrefillTokenCountAt(
 external int _benchmarkInfoGetDecodeTokenCountAt(
   Pointer<Opaque> benchmarkInfo,
   int index,
+  Pointer<Size> out,
 );
 
 @Native<_BenchmarkInfoGetValueAtNative>(
   symbol: 'litert_lm_benchmark_info_get_prefill_tokens_per_sec_at',
   assetId: _codeAssetName,
 )
-external double _benchmarkInfoGetPrefillTokensPerSecondAt(
+external int _benchmarkInfoGetPrefillTokensPerSecondAt(
   Pointer<Opaque> benchmarkInfo,
   int index,
+  Pointer<Double> out,
 );
 
 @Native<_BenchmarkInfoGetValueAtNative>(
   symbol: 'litert_lm_benchmark_info_get_decode_tokens_per_sec_at',
   assetId: _codeAssetName,
 )
-external double _benchmarkInfoGetDecodeTokensPerSecondAt(
+external int _benchmarkInfoGetDecodeTokensPerSecondAt(
   Pointer<Opaque> benchmarkInfo,
   int index,
+  Pointer<Double> out,
 );
 
 @Native<Void Function(Pointer<Opaque>)>(
@@ -2084,11 +1996,11 @@ external double _benchmarkInfoGetDecodeTokensPerSecondAt(
 )
 external void _conversationDelete(Pointer<Opaque> conversation);
 
-@Native<Pointer<Utf8> Function(Pointer<Opaque>)>(
+@Native<_GetStringNative>(
   symbol: 'litert_lm_json_response_get_string',
   assetId: _codeAssetName,
 )
-external Pointer<Utf8> _jsonResponseGetString(Pointer<Opaque> response);
+external int _jsonResponseGetString(Pointer<Opaque> response, _OutString out);
 
 @Native<Void Function(Pointer<Opaque>)>(
   symbol: 'litert_lm_json_response_delete',
@@ -2102,17 +2014,17 @@ external void _jsonResponseDelete(Pointer<Opaque> response);
 )
 external void _engineDelete(Pointer<Opaque> engine);
 
-@Native<Void Function(Int)>(
+@Native<Int Function(Int)>(
   symbol: 'litert_lm_set_min_log_level',
   assetId: _codeAssetName,
 )
-external void _setMinimumLogLevel(int level);
+external int _setMinimumLogLevel(int level);
 
-@Native<Pointer<Opaque> Function(Pointer<Utf8>)>(
+@Native<Int Function(Pointer<Utf8>, _OutHandle)>(
   symbol: 'litert_lm_loaded_file_create',
   assetId: _codeAssetName,
 )
-external Pointer<Opaque> _loadedFileCreate(Pointer<Utf8> modelPath);
+external int _loadedFileCreate(Pointer<Utf8> modelPath, _OutHandle out);
 
 @Native<Void Function(Pointer<Opaque>)>(
   symbol: 'litert_lm_loaded_file_delete',
@@ -2120,10 +2032,99 @@ external Pointer<Opaque> _loadedFileCreate(Pointer<Utf8> modelPath);
 )
 external void _loadedFileDelete(Pointer<Opaque> loadedFile);
 
-@Native<Bool Function(Pointer<Opaque>)>(
+@Native<_GetBoolNative>(
   symbol: 'litert_lm_loaded_file_has_speculative_decoding_support',
   assetId: _codeAssetName,
 )
-external bool _loadedFileHasSpeculativeDecodingSupport(
+external int _loadedFileHasSpeculativeDecodingSupport(
   Pointer<Opaque> loadedFile,
+  Pointer<Bool> out,
+);
+
+@Native<_GetIntNative>(
+  symbol: 'litert_lm_loaded_file_model_type',
+  assetId: _codeAssetName,
+)
+external int _modelType(Pointer<Opaque> file, Pointer<Int> out);
+
+@Native<_GetStringNative>(
+  symbol: 'litert_lm_loaded_file_min_runtime_version',
+  assetId: _codeAssetName,
+)
+external int _minRuntimeVersion(Pointer<Opaque> file, _OutString out);
+
+@Native<Int Function(Pointer<Opaque>, Pointer<Uint32>)>(
+  symbol: 'litert_lm_loaded_file_max_context_tokens',
+  assetId: _codeAssetName,
+)
+external int _maxContextTokens(Pointer<Opaque> file, Pointer<Uint32> out);
+
+@Native<Int Function(Pointer<Opaque>, Pointer<Int32>)>(
+  symbol: 'litert_lm_loaded_file_max_vision_token_budget',
+  assetId: _codeAssetName,
+)
+external int _maxVisionTokenBudget(Pointer<Opaque> file, Pointer<Int32> out);
+
+@Native<_GetBoolNative>(
+  symbol: 'litert_lm_loaded_file_is_dynamic_context',
+  assetId: _codeAssetName,
+)
+external int _isDynamicContext(Pointer<Opaque> file, Pointer<Bool> out);
+
+@Native<_GetBoolNative>(
+  symbol: 'litert_lm_loaded_file_supports_thinking',
+  assetId: _codeAssetName,
+)
+external int _supportsThinking(Pointer<Opaque> file, Pointer<Bool> out);
+
+@Native<_GetBoolNative>(
+  symbol: 'litert_lm_loaded_file_supports_function_calling',
+  assetId: _codeAssetName,
+)
+external int _supportsFunctionCalling(Pointer<Opaque> file, Pointer<Bool> out);
+
+@Native<_GetIntNative>(
+  symbol: 'litert_lm_loaded_file_sampler_type',
+  assetId: _codeAssetName,
+)
+external int _samplerType(Pointer<Opaque> file, Pointer<Int> out);
+
+@Native<Int Function(Pointer<Opaque>, Pointer<Int32>)>(
+  symbol: 'litert_lm_loaded_file_sampler_top_k',
+  assetId: _codeAssetName,
+)
+external int _samplerTopK(Pointer<Opaque> file, Pointer<Int32> out);
+
+@Native<Int Function(Pointer<Opaque>, Pointer<Float>)>(
+  symbol: 'litert_lm_loaded_file_sampler_top_p',
+  assetId: _codeAssetName,
+)
+external int _samplerTopP(Pointer<Opaque> file, Pointer<Float> out);
+
+@Native<Int Function(Pointer<Opaque>, Pointer<Float>)>(
+  symbol: 'litert_lm_loaded_file_sampler_temperature',
+  assetId: _codeAssetName,
+)
+external int _samplerTemperature(Pointer<Opaque> file, Pointer<Float> out);
+
+@Native<Int Function(Pointer<Opaque>, Int, Pointer<Bool>)>(
+  symbol: 'litert_lm_loaded_file_supports_input_modality',
+  assetId: _codeAssetName,
+)
+external int _supportsInputModality(
+  Pointer<Opaque> file,
+  int modality,
+  Pointer<Bool> out,
+);
+
+@Native<Int Function(Pointer<Opaque>, Int, Pointer<Int>, Size, Pointer<Size>)>(
+  symbol: 'litert_lm_loaded_file_modality_supported_backends',
+  assetId: _codeAssetName,
+)
+external int _supportedBackends(
+  Pointer<Opaque> file,
+  int modality,
+  Pointer<Int> backends,
+  int capacity,
+  Pointer<Size> count,
 );

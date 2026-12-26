@@ -1,9 +1,9 @@
 import 'dart:convert';
 
-import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:litertlm/litertlm.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'model/asset.dart';
 
@@ -217,7 +217,13 @@ class _MainAppState extends State<MainApp> {
     final assets =
         manifest
             .listAssets()
-            .where((asset) => asset.endsWith('.litertlm'))
+            .where(
+              (asset) =>
+                  asset.endsWith('.litertlm') ||
+                  asset.endsWith('.litertlm.0.part'),
+            )
+            .map((asset) => asset.replaceFirst(RegExp(r'\.0\.part$'), ''))
+            .toSet()
             .toList()
           ..sort();
     setState(() {

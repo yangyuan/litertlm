@@ -7,7 +7,7 @@ API Reference: https://pub.dev/documentation/litertlm/latest/
 
 Live Example Flutter Project: https://github.com/yangyuan/agentic-lite
 
-Powered by LiteRT-LM v0.17.0.
+Powered by LiteRT-LM v0.21.0.
 
 ## Overview
 This package is a lightweight bridge to the official LiteRT-LM runtimes. It uses each platform's optimized distribution, providing the same hardware acceleration and capabilities, including the Swift package on iOS and macOS, the Maven artifact on Android, and CLI distribution on Windows.
@@ -18,11 +18,9 @@ This package is a lightweight bridge to the official LiteRT-LM runtimes. It uses
 | iOS | Official Swift package | FFI |
 | Android | Official Maven artifact | JNI |
 | macOS | Official Swift package | FFI |
-| Windows* | Official CLI distribution | FFI |
+| Windows | Official CLI distribution | FFI |
 | Linux | Official CLI distribution | FFI |
 | Web | Official NPM package | JS interop |
-
-**Note:** Windows ARM64 is not currently supported because there is no official upstream package available.
 
 ## Usage
 
@@ -103,6 +101,15 @@ final callbackText = StringBuffer();
 final callback = MessageCallback.from(
   onMessage: (message) {
     callbackText.write(message.text);
+    for (final toolCall in message.toolCalls) {
+      print('Calling ${toolCall.name}');
+    }
+    if (message.role == Role.tool) {
+      print('Tools finished');
+    }
+    if (message.isEndOfTurn) {
+      print('Finished: ${message.finishReason}');
+    }
   },
   onDone: () {
     print(callbackText);
@@ -255,10 +262,9 @@ After the fragments, a later message contains the complete parsed `ToolCall` in 
 `ExperimentalFlags` provides switches for experimental runtime behavior. The upstream Kotlin SDK exposes `ExperimentalFlags` as global runtime flags. To provide consistent behavior across platforms, `litertlm` follows the same design for `ExperimentalFlags`.
 
 Supported `ExperimentalFlags`:
-* `enableBenchmark`: Enables benchmark collection for engines created after the flag is set.
+* `enableBenchmark`: Enables benchmark collection for engines initialized after the flag is set.
 * `enableConversationConstrainedDecoding`: Enables constrained decoding for conversations created after the flag is set.
 * `enableConversationToolCallStreaming`: Enables tool-call token streaming for subsequently created conversations.
-* `enableSpeculativeDecoding`: Controls speculative decoding for engines created after the flag is set. `null` uses the model default, `true` enables it, and `false` disables it.
 * `conversationToolCallStreamingChannelName`: Sets the channel name for streamed tool-call tokens.
 * `filterChannelContentFromKvCache`: Controls whether channel content is filtered from the KV cache. `null` uses the runtime or model default.
 * `visualTokenBudget`: The visual token budget.
@@ -268,9 +274,13 @@ Supported `ExperimentalFlags`:
 ### LiteRtLmException
 LiteRT-LM depends heavily on device hardware, runtime support, and model capabilities. Even when the APIs are used correctly, some actions may fail because of the user's hardware or model selection. Upstream LiteRT-LM may fail silently while logging the underlying issue in native logs. Since those logs are not practical to catch and handle internally, this package throws `LiteRtLmException` when LiteRT-LM clearly refuses to work. Developers can set `LogSeverity` to inspect detailed device logs. It is recommended to catch `LiteRtLmException` around the engine lifecycle and handle it as a recoverable runtime failure.
 
-### LiteRtLmNativeException, LiteRtLmOutOfMemoryException
+### LiteRtLmNativeException
 
-`LiteRtLmNativeException` is thrown when a native exception occurs while creating an engine, conversation, or session. `LiteRtLmOutOfMemoryException` is a specialized subtype for native memory allocation failures. Both extend `LiteRtLmException`. After catching either exception, dispose the engine instead of reusing it.
+`LiteRtLmNativeException` reports a LiteRT-LM error with a `message` and an optional `statusCode`.
+
+### LiteRtLmRuntimeException, LiteRtLmOutOfMemoryException
+
+`LiteRtLmRuntimeException` is thrown when the package catches an unhandled C++ exception during engine, conversation, or session creation. `LiteRtLmOutOfMemoryException` is its subtype for allocation failures. After catching either exception, dispose the engine instead of reusing it.
 
 ### UnsupportedError
 LiteRT-LM is under fast development, and not all features are immediately available on every platform. This package throws `UnsupportedError` when the selected platform runtime does not support the requested feature.

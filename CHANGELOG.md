@@ -1,3 +1,13 @@
+## 0.0.15
+
+* Updated LiteRT-LM runtime dependencies across supported platforms to v0.21.0.
+* **Breaking:** `LiteRtLmNativeException` now reports SDK failures with an optional `statusCode`. Exceptions caught by the native guards, including `LiteRtLmOutOfMemoryException`, now extend `LiteRtLmRuntimeException` instead.
+* **Breaking:** `Message.role` is required. Use `Message.isEndOfTurn` instead of `Message.isEmpty` or `MessageCallback.onMessageDone`. The final response includes `finishReason` and optional `executorStats`.
+* **Breaking:** Moved sampling, LoRA and output limits from `ConversationConfig.sessionConfig` directly to `ConversationConfig`. Replaced `ExperimentalFlags.enableSpeculativeDecoding` with `speculativeDecodingConfig` on engines, conversations and sessions.
+* **Breaking:** Model loading starts in `Engine.initialize()`. An omitted backend now uses the runtime default (CPU on native, GPU on web).
+* **Breaking:** Dispose conversations and sessions before their engine. Cancelling active generation prevents reuse of the cancelled handle. Use `clone()` before generation to preserve its state.
+* Improved streaming with automatic tool calling. The stream now includes tool calls and a `Role.tool` message with their results, and multiple tool calls arriving in separate chunks are all executed.
+
 ## 0.0.14
 
 * Updated LiteRT-LM runtime dependencies across supported platforms to v0.17.0.
